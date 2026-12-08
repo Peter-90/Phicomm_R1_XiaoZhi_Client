@@ -218,6 +218,9 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;heigh
   background:#fff;margin-top:-8px;box-shadow:0 2px 8px rgba(0,0,0,.4)}
 .volrow{display:flex;align-items:center;gap:12px}
 .volrow .v{font-size:13px;color:var(--tx2);min-width:56px;text-align:right;font-variant-numeric:tabular-nums}
+.volrow .volpct{display:flex;align-items:center;gap:4px;white-space:nowrap}
+.volrow .volpct input{width:62px;padding:7px 4px;text-align:right}
+#vol{flex:1;min-width:0;width:0}
 
 /* ---------- 列表 ---------- */
 /* ★ pl-1.6.74：列表行**禁止选中文字** —— 长按歌名时浏览器会先弹「选中/复制」，
@@ -476,13 +479,13 @@ body.embed .wrap{max-width:none;padding:0 8px 8px}
     </div>
 
     <div class="card tight">
-      <div class="ttl">音量 <span class="hint" id="volHint">系统音量</span></div>
+      <div class="ttl">音量 <span class="hint" id="volHint">音箱音量</span></div>
       <div class="volrow">
-        <input type="range" id="vol" min="0" max="15" value="1" oninput="onVolDrag(this.value)">
-        <span class="v" id="volV">1 / 15</span>
+        <input type="range" id="vol" min="0" max="100" step="1" value="20" aria-label="音量" oninput="onVolDrag(this.value)">
+        <label class="volpct"><input type="number" id="volPct" min="0" max="100" step="1" value="20" aria-label="音量百分比" oninput="onVolDrag(this.value)">%</label>
         <button class="btn sm" id="volApply" onclick="volApply()">应用</button>
       </div>
-      <div class="note" style="margin-top:6px">防误触：拖动只改显示，点「应用」才真正生效；
+      <div class="note" style="margin-top:6px">可拖动或输入 0–100%，点「应用」才真正生效；
         3 秒不点会自动还原到原音量。</div>
     </div>
 
@@ -2068,16 +2071,18 @@ function tgAuto() {
 
 /* ---------- 音量（防误触：拖动→应用→3s 还原） ---------- */
 var volSetTs = 0;
-/* volApplied = 最后一次真生效的音量档位；volPending = 拖了还没应用 */
-var volApplied = -1, volPending = false, volTimer = null, volHintTxt = "系统音量";
+/* volApplied = 已确认的百分比；volPending = 编辑了还没应用 */
+var volApplied = -1, volPending = false, volTimer = null, volHintTxt = "音箱音量";
 
 /* 拖动只改显示 + 进入待应用态；3s 不点「应用」自动还原 */
 function onVolDrag(val) {
-  var mv = +($("vol").max || 15);
-  $("volV").textContent = val + " / " + mv;
+  if (String(val).trim() !== "" && isFinite(+val) && +val >= 0 && +val <= 100 && +val % 1 === 0) {
+    $("vol").value = val;
+    $("volPct").value = val;
+  }
   volPending = true;
   var b = $("volApply");
-  if (b) { b.classList.add("hot"); b.textContent = "应用 " + val; }
+  if (b) { b.classList.add("hot"); b.textContent = "应用"; }
   var h = $("volHint");
   if (h) h.textContent = "待应用…";
   if (volTimer) clearTimeout(volTimer);
@@ -2090,46 +2095,40 @@ function volRevert() {
   var el = $("vol");
   var back = volApplied >= 0 ? volApplied : (+el.value || 0);
   el.value = back;
-  $("volV").textContent = back + " / " + (el.max || 15);
+  $("volPct").value = back;
   var b = $("volApply");
   if (b) { b.classList.remove("hot"); b.textContent = "应用"; }
   $("volHint").textContent = volHintTxt;
 }
 /* 点「应用」：真正把音量发下去 */
 function volApply() {
-  if (volTimer) { clearTimeout(volTimer); volTimer = null; }
-  volPending = false;
-  var el = $("vol");
-  var val = +el.value;
-  volApplied = val;
-  volSetTs = Date.now();
-  var b = $("volApply");
-  if (b) { b.classList.remove("hot"); b.textContent = "应用"; }
-  volSend(val);
-}
-/* 真正生效的发送逻辑（原 onVol） */
-function volSend(val) {
-  var mv = +($("vol").max || 15);
-  /* ★★ v1.3.155：player 的音量只有 WS {"type":"set_vol","vol":N} 能改（0..max_vol 档位）。
-     以前走 /api/set vol= —— 那是**系统 STREAM_MUSIC 的 0~100 百分比**，量纲完全不同：
-       · 拖到 1~3 档 ⇒ setSystemVolume(1) ⇒ target = 1*15/100 = 0 ⇒ 系统流被设成 0（静音）
-       · 回读 readSystemVolume() = 0 ⇒ 滑块被拽回 0  ← 用户看到的「复位到 0」
-       · 而且 player 播的根本不是那条流 ⇒ 怎么拖都不响  ← 「音量调不了」
-     WS 离线时没法改 player，就退回去改系统流（并把量纲换算对），同时说清楚只改了哪一半。 */
-  if (wsOK) {
-    wsSend({ type: "set_vol", vol: +val });
-    wsAsk("get_info");                   // 小飞版也是发完立刻问一次
+  if ($("volApply").disabled) return;
+  var input = String($("volPct").value).trim();
+  var val = +input;
+  if (!input || !isFinite(val) || val < 0 || val > 100 || val % 1 !== 0) {
+    toast("请输入 0–100 的整数百分比");
     return;
   }
-  var pct = Math.round(+val * 100 / (mv || 1));
-  act("vol", "v=" + pct).then(function () {
-    // v1.3.163：原厂 player 用 MediaPlayer 播的就是 STREAM_MUSIC（实测 setStreamVolume
-    // 能改到实际输出设备 spdif 那一路），所以这条**对它有效**；只有魔改 player 才另有一套
-    // 自己的音量（那个必须走 8080 的 set_vol，原厂没有）。
-    // pl-1.1.1：player 侧服务端会把百分比换算回档位再写系统流，直接回显它的结果
-    // （例如「OK 音量 3/15」），比自己再算一遍百分比不容易误解。
-    toast("已设系统音乐流 " + pct + "%（" + val + "/" + mv + " 档）" + (S.pl ? " —— 由 player 落地" : ""));
+  if (volTimer) { clearTimeout(volTimer); volTimer = null; }
+  volPending = false;
+  volSetTs = Date.now();
+  var b = $("volApply");
+  if (b) { b.disabled = true; b.classList.remove("hot"); b.textContent = "应用中"; }
+  return volSend(val).then(function (r) {
+    if (r && r.ok) {
+      volApplied = r.percent != null ? r.percent : val;
+      toast(r.msg || ("音量 " + volApplied + "%"));
+    } else {
+      toast(r && r.msg ? r.msg : "音量设置失败");
+    }
+    volSetTs = 0;
+    if (b) b.disabled = false;
+    volRevert();
   });
+}
+/* 直接发送百分比，由统一控制器落实到系统音量。 */
+function volSend(val) {
+  return act("vol", "v=" + val, true);
 }
 
 /* 回填音量：① 值无效(-1)不回填 ② 刚拖过 2.5s 内不回填（否则取整误差会把滑块拽回去）
@@ -2140,10 +2139,11 @@ function applyVol(v, mv, hint) {
   if (Date.now() - volSetTs < 2500) return;
   volHintTxt = hint || volHintTxt;
   var el = $("vol");
-  if (mv > 0) el.max = mv;
+  if (mv > 0) v = Math.round(v * 100 / mv); // 旧 WS 回报档位时也统一显示百分比
+  el.max = 100;
   el.value = v;
   volApplied = v;
-  $("volV").textContent = v + " / " + (el.max || 15);
+  $("volPct").value = v;
   $("volHint").textContent = hint;
 }
 /* 循环模式：pl-1.2.0 起用**原厂真值** —— AbsPlayer.setPlayMode 只认
@@ -4636,13 +4636,9 @@ function load() {
     applyGainLock(!!a.alc);
     fillChain(a);
 
-    // 音量：WS 在线时由 get_info 覆盖；离线才用自有值（自有是 0~100 百分比，要换算成档位）
-    // ★ pl-1.1.1：player 会把真实满档 volMax 报上来，滑块量程跟着它走
-    if (S.pl && m.volMax > 0) $("vol").max = m.volMax;
+    // 直接显示后端实际百分比，不能再按 volMax 取整回系统档位。
     if (!wsOK && m.volume != null && m.volume >= 0) {
-      var mv0 = +($("vol").max || 15);
-      applyVol(Math.round(m.volume * mv0 / 100), 0,
-        S.pl ? "系统音乐流（player 直读）" : "系统音乐流");
+      applyVol(m.volume, 0, "音箱音量");
     }
 
     // 电台（v1.3.156：从横向 chips 改成可滚动列表 —— 可视 5 行，多于 5 台在框内滑；

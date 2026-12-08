@@ -294,7 +294,6 @@ public final class PlayerBridge {
     private static volatile boolean pushed;
 
     /** v1.3.100：最近一次设置的音量（0~100，-1=未设置过），仅供状态回显。 */
-    private static volatile int lastVolume = -1;
 
     /**
      * v1.3.132：粗粒度「音乐在播」软状态 —— 只跟踪经过本类的播放动作。
@@ -806,6 +805,17 @@ public final class PlayerBridge {
         }
     }
 
+    /** 只串行化取消与本地 play 消息发送；等待 TTS、prepare 和重试间隔均不持锁。 */
+    private static final Object kickLock = new Object();
+    private static int kickGeneration = 0;
+
+    /** 主动告别撤销旧延迟起播，等已进入发送的消息结束后再暂停；新播放请求照常起播。 */
+    public static void cancelPendingPlay() {
+        synchronized (kickLock) {
+            kickGeneration++;
+        }
+    }
+
     /**
      * v1.3.93：补一脚「真正开始播」。
      *
@@ -862,6 +872,10 @@ public final class PlayerBridge {
      *              真没起来才补下一条（所以 times 只是兜底上限，正常跑不满）。
      */
     private static void kickPlay(final String why, final long delayMs, final int times) {
+        final int generation;
+        synchronized (kickLock) {
+            generation = kickGeneration;
+        }
         new Thread(new Runnable() {
             public void run() {
                 // ===== v1.3.365：起播前等小智把播报语说完 =====
@@ -878,9 +892,16 @@ public final class PlayerBridge {
                     } catch (Throwable t) {
                         // ignore
                     }
-                    boolean ok = msg(3, null);
-                    if (ok) {
-                        softPlaying = true;   // v1.3.132：补发的 play 也说明在播了
+                    boolean ok;
+                    synchronized (kickLock) {
+                        if (generation != kickGeneration) {
+                            SessionLog.i("kick play (" + why + "): cancelled by user quit");
+                            return;
+                        }
+                        ok = msg(3, null);
+                        if (ok) {
+                            softPlaying = true;   // v1.3.132：补发的 play 也说明在播了
+                        }
                     }
                     SessionLog.i("kick play (" + why + ") #" + (i + 1) + ": "
                             + (ok ? "sent" : "msgcenter FAIL"));
@@ -1984,64 +2005,60 @@ public final class PlayerBridge {
 
     // ---------------- v1.3.99：web 控制台接口 ----------------
 
-    /** 运行时状态（供 /api/status 展示） */
-    private static final int STREAM_MUSIC = 3;
-
     /**
-     * v1.3.100：直接改系统 STREAM_MUSIC 音量（player 播的就是这条流）。
-     * 用反射写，省掉对 android.media.AudioManager 的编译期依赖。
+     * 百分比统一交给 player 的主增益控制器，语音与网页使用同一音量曲线。
      *
-     * @return null 表示成功，否则返回失败原因（调用方据此回退到 DLNA）。
+     * @return null 表示已读回目标值，否则返回失败原因；不退回粗档或 DLNA。
      */
     private static String setSystemVolume(int lv0to100) {
-        Context c = app;
-        if (c == null) {
-            return "app context is null";
-        }
+        HttpURLConnection c = null;
         try {
-            Object am = c.getSystemService(Context.AUDIO_SERVICE);
-            if (am == null) {
-                return "AudioManager is null";
+            c = (HttpURLConnection) new URL("http://127.0.0.1:8080/api/act").openConnection();
+            c.setRequestMethod("POST");
+            c.setConnectTimeout(1200);
+            c.setReadTimeout(2000);
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=utf-8");
+            byte[] body = ("op=vol&v=" + lv0to100).getBytes("UTF-8");
+            c.setFixedLengthStreamingMode(body.length);
+            java.io.OutputStream out = c.getOutputStream();
+            try {
+                out.write(body);
+            } finally {
+                out.close();
             }
-            Class<?> cls = Class.forName("android.media.AudioManager");
-            int max = ((Integer) cls.getMethod("getStreamMaxVolume", int.class)
-                    .invoke(am, Integer.valueOf(STREAM_MUSIC))).intValue();
-            if (max <= 0) {
-                return "max volume=" + max;
+            int code = c.getResponseCode();
+            if (code != 200) {
+                return "播放器 HTTP " + code;
             }
-            int target = (int) (lv0to100 * max / 100.0f + 0.5f);
-            cls.getMethod("setStreamVolume", int.class, int.class, int.class)
-                    .invoke(am, Integer.valueOf(STREAM_MUSIC),
-                            Integer.valueOf(target), Integer.valueOf(0));
-            Log.i(TAG, "volume: set music stream " + target + "/" + max
-                    + " (req " + lv0to100 + "%, readback " + readSystemVolume() + "%)");
+            JSONObject result = new JSONObject(readAll(c.getInputStream(), 8192, 2500));
+            if (!result.optBoolean("ok", false)) {
+                return result.optString("msg", "播放器拒绝调整音量");
+            }
+            int actual = result.optInt("percent", -1);
+            if (actual != lv0to100) {
+                return "播放器音量读回 " + actual + "%，请求 " + lv0to100 + "%";
+            }
+            Log.i(TAG, "volume: player fine volume " + actual + "%");
             return null;
         } catch (Throwable t) {
-            return String.valueOf(t);
+            return "播放器音量接口不可用：" + t;
+        } finally {
+            if (c != null) {
+                c.disconnect();
+            }
         }
     }
 
-    /** 读回系统音乐流音量（0~100）。失败返回 -1。 */
-    private static int readSystemVolume() {
-        Context c = app;
-        if (c == null) {
-            return -1;
-        }
+    /** 读回主增益与媒体流共同形成的有效百分比；专用入口不反代 device。失败返回 -1。 */
+    static int readSystemVolume() {
         try {
-            Object am = c.getSystemService(Context.AUDIO_SERVICE);
-            if (am == null) {
-                return -1;
-            }
-            Class<?> cls = Class.forName("android.media.AudioManager");
-            int max = ((Integer) cls.getMethod("getStreamMaxVolume", int.class)
-                    .invoke(am, Integer.valueOf(STREAM_MUSIC))).intValue();
-            int cur = ((Integer) cls.getMethod("getStreamVolume", int.class)
-                    .invoke(am, Integer.valueOf(STREAM_MUSIC))).intValue();
-            if (max <= 0) {
-                return -1;
-            }
-            return (int) (cur * 100.0f / max + 0.5f);
+            JSONObject result = new JSONObject(httpGet("http://127.0.0.1:8080/api/volume",
+                    1000, 8192, 2000));
+            int percent = result.optInt("percent", -1);
+            return result.optBoolean("ok", false) && percent >= 0 && percent <= 100 ? percent : -1;
         } catch (Throwable t) {
+            Log.w(TAG, "read fine volume: " + t);
             return -1;
         }
     }
@@ -2437,7 +2454,7 @@ public final class PlayerBridge {
             // v1.3.172：播放模式回显（1=随机 2=顺序 3=单曲循环），页面 seg 据此高亮
             o.put("mode", lastMode);
             int v = readSystemVolume();
-            o.put("volume", v >= 0 ? v : lastVolume);
+            o.put("volume", v);
         } catch (Throwable t) {
             Log.w(TAG, "status json: " + t);
         }
@@ -7485,20 +7502,13 @@ public final class PlayerBridge {
                 if (lv < 0 || lv > 100) {
                     return "ERR level 需要 0~100";
                 }
-                // v1.3.100：优先直接改系统 STREAM_MUSIC 音量。player 播的就是这条流，
-                // 一条 API 立刻生效，不依赖 DLNA 状态机（DLNA 忙时会给 501 且
-                // 只影响它的音量，与系统流还不同源）。
+                // 与网页共用 player 控制器；不能把失败伪装成旧的粗档调整成功。
                 String err = setSystemVolume(lv);
                 if (err == null) {
-                    lastVolume = lv;
-                    return "OK 音量设为 " + lv + "（系统音乐流）";
+                    return "OK 音量设为 " + lv + "%";
                 }
-                SessionLog.i("volume sys fail: " + err + " -> fallback dlna");
-                rcs("SetVolume", "<u:SetVolume xmlns:u=\"urn:schemas-upnp-org:service:RenderingControl:1\">"
-                        + "<InstanceID>0</InstanceID><Channel>Master</Channel>"
-                        + "<DesiredVolume>" + lv + "</DesiredVolume></u:SetVolume>");
-                lastVolume = lv;
-                return "OK 音量设为 " + lv + "（DLNA 兜底）";
+                SessionLog.i("volume fail: " + err);
+                return err.startsWith("ERR") ? err : "ERR " + err;
             }
             if ("random".equals(op)) {
                 if (!idxLoaded) {

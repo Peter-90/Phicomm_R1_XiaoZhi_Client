@@ -2,6 +2,9 @@ package cn.workbuddy.r1client;
 
 import android.content.Context;
 import android.media.AudioManager;
+import android.os.IBinder;
+import android.os.Parcel;
+import android.os.SystemClock;
 import android.util.Log;
 
 /**
@@ -29,7 +32,7 @@ import android.util.Log;
  *
  * <p>★★★ <b>必须还原</b>：抬音量只是「这次的闹钟要听得见」，不是改用户设置。
  * 关闭闹钟 / 超时 / 响铃中被下一次打断，都会走 {@link #restore()} 写回原值；
- * 只有真的动过（{@code sMusicTouched}）才写，避免把用户正常音量白白重写一遍。</p>
+     * 只有需要还原（{@code sMusicTouched}）才写，失败则保留快照供下次收尾重试。</p>
  */
 final class AlarmVol {
 
@@ -40,9 +43,21 @@ final class AlarmVol {
 
     private static Context app;
 
-    /** 本轮媒体流的原始值（-1 = 没动过 / 未知）；只有 touched 为 true 才写回 */
+    /** 本轮用户有效百分比、原始媒体档位和主增益；只用于临时响铃恢复。 */
     private static int sMusicOrig = -1;
+    private static int sMusicStepOrig = -1;
+    private static int sMasterOrig = -1;
     private static boolean sMusicTouched = false;
+    private static int pendingNativeStep = -1;
+    // 与 player FineVolume 同一次本机实测；两个 APK 各自观察 AudioFlinger。
+    private static final double[] CURVE = {
+        0.0, 0.0010000151814892888, 0.0027227362152189016,
+        0.008760008960962296, 0.02385084331035614, 0.03704700618982315,
+        0.05432539060711861, 0.0754227563738823, 0.10471338033676147,
+        0.1535506695508957, 0.21318243443965912, 0.28375422954559326,
+        0.3771129846572876, 0.48123106360435486, 0.6140952706336975,
+        0.8161404728889465
+    };
 
     private AlarmVol() {
     }
@@ -90,11 +105,11 @@ final class AlarmVol {
         }
         try {
             int mx = a.getStreamMaxVolume(stream);
-            if (mx <= 0) {
+            if (mx != 15 || stream != STREAM_MUSIC) {
                 return false;
             }
             int idx = (int) (pct * mx / 100.0f + 0.5f);
-            a.setStreamVolume(stream, idx, 0);
+            writeStep(a, idx);
             return true;
         } catch (Throwable t) {
             Log.w(TAG, "set(" + stream + "," + pct + "%): " + t);
@@ -102,35 +117,136 @@ final class AlarmVol {
         }
     }
 
-    /**
-     * 响铃前调用：把<b>媒体流</b>抬到至少 {@code pct}。
-     *
-     * <p>只在「低了」的时候动，且记下动之前的原值。返回做了什么（给日志用，
-     * 空串 = 本来就够响，什么都没动）。</p>
-     *
-     * <p>★ 只动媒体流。STREAM_ALARM 那条流写不动（见类注释），碰它只会制造
-     * 「日志说改了、其实没改」的假象 —— 别再加回来。</p>
-     */
+    private static void writeStep(AudioManager audio, int step) throws Exception {
+        if (audio.getStreamVolume(STREAM_MUSIC) == step) return;
+        audio.setStreamVolume(STREAM_MUSIC, step, 0);
+        if (audio.getStreamVolume(STREAM_MUSIC) != step) {
+            throw new IllegalStateException("系统档位回读不一致");
+        }
+        pendingNativeStep = step;
+        settleNativeStep();
+    }
+
+    private static void settleNativeStep() throws Exception {
+        if (pendingNativeStep < 0) return;
+        awaitNativeStep(pendingNativeStep);
+        pendingNativeStep = -1;
+    }
+
+    /** Android 5.1 IAudioFlinger 原生 Parcel，无 Java exception header；仅本机 output 2。 */
+    private static void awaitNativeStep(int step) throws Exception {
+        IBinder flinger = (IBinder) Class.forName("android.os.ServiceManager")
+                .getMethod("getService", String.class).invoke(null, "media.audio_flinger");
+        if (flinger == null) throw new IllegalStateException("AudioFlinger 不可用");
+        Parcel data = Parcel.obtain(), reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken("android.media.IAudioFlinger");
+            data.writeInt(2);
+            if (!flinger.transact(6, data, reply, 0) || reply.dataAvail() != 8 || reply.readLong() <= 0) {
+                throw new IllegalStateException("已校准的音频输出 2 不可用");
+            }
+        } finally {
+            reply.recycle(); data.recycle();
+        }
+        long deadline = SystemClock.uptimeMillis() + 750L;
+        double expected = CURVE[step];
+        while (true) {
+            data = Parcel.obtain(); reply = Parcel.obtain();
+            try {
+                data.writeInterfaceToken("android.media.IAudioFlinger");
+                data.writeInt(STREAM_MUSIC); data.writeInt(2);
+                if (!flinger.transact(14, data, reply, 0) || reply.dataAvail() != 4) {
+                    throw new IllegalStateException("AudioFlinger 音量回读失败");
+                }
+                float value = reply.readFloat();
+                if (Float.isNaN(value) || value < 0.0f || value > 1.0f) {
+                    throw new IllegalStateException("AudioFlinger 音量无效");
+                }
+                if (Math.abs(value - expected) <= Math.max(1e-7, expected * 1e-5)) return;
+            } finally {
+                reply.recycle(); data.recycle();
+            }
+            if (SystemClock.uptimeMillis() >= deadline) {
+                throw new IllegalStateException("底层音量回读超时（第 " + step + " 档）");
+            }
+            Thread.sleep(5L);
+        }
+    }
+
+    /** Android 5.1 隐藏主音量接口；失败返回 -1，不能默认成 100 后丢失用户设置。 */
+    private static int master() {
+        try {
+            int value = ((Integer) AudioManager.class.getMethod("getMasterVolume").invoke(am())).intValue();
+            return value >= 0 && value <= 100 ? value : -1;
+        } catch (Throwable t) {
+            Log.w(TAG, "get master: " + t);
+            return -1;
+        }
+    }
+
+    private static boolean setMaster(int value) {
+        try {
+            AudioManager.class.getMethod("setMasterVolume", int.class, int.class)
+                    .invoke(am(), Integer.valueOf(value), Integer.valueOf(0));
+            return master() == value;
+        } catch (Throwable t) {
+            Log.w(TAG, "set master: " + t);
+            return false;
+        }
+    }
+
+    private static String failed(String message) {
+        String error = "ERR " + message;
+        Log.w(TAG, error);
+        SessionLog.i("alarm vol: " + error);
+        return error;
+    }
+
+    /** 响铃时设定媒体档位并取消主增益衰减；结束恢复首次快照，不改用户持久设置。 */
     static synchronized String guard(int pct) {
+        try {
+            settleNativeStep();
+        } catch (Throwable t) {
+            return failed("底层音量未确认，保留当前主增益和恢复快照: " + t);
+        }
         int mu = get(STREAM_MUSIC);
-        if (mu < 0) {
-            return "";
+        int gain = master();
+        if (mu < 0 || gain < 0) {
+            return failed("无法读取响铃前音量，未修改");
         }
         /* v1.3.253：语义从「至少抬到这个值」改成「**设成**这个值」（高了也要降）。
            用户要求：「音乐播放时响铃 ⇒ 暂停音乐，音量设到铃声音量」。
-           相等就什么都不做 —— 免得白记一次原值、关掉时又白写一遍。 */
+           媒体档位相等且主增益为 100% 才能跳过；否则细调衰减会让铃声偏小或静音。 */
         if (mu == pct) {
-            return "";
+            if (gain == 100) {
+                return "";
+            }
         }
         if (!sMusicTouched) {
-            sMusicOrig = mu;
+            sMusicStepOrig = am().getStreamVolume(STREAM_MUSIC);
+            sMasterOrig = gain;
+            // 专用 player 入口只读 FineVolume，不会反调 device 或抢占 AlarmVol 锁。
+            sMusicOrig = PlayerBridge.readSystemVolume();
         }
-        if (!set(STREAM_MUSIC, pct)) {
-            return "";
-        }
+        // 先记恢复责任，写入失败时仍保留快照，关铃后可以重试。
         sMusicTouched = true;
+        if (mu != pct && !set(STREAM_MUSIC, pct)) {
+            return failed("响铃媒体音量未确认，未提升主增益，保留快照待重试");
+        }
+        if (mu == pct && gain != 100) {
+            try {
+                // 档位缓存相等也可能有其他入口的下发尚未到达 Flinger。
+                pendingNativeStep = am().getStreamVolume(STREAM_MUSIC);
+                settleNativeStep();
+            } catch (Throwable t) {
+                return failed("底层音量未确认，未提升主增益，保留快照待重试: " + t);
+            }
+        }
+        if (gain != 100 && !setMaster(100)) {
+            return failed("响铃主增益设置失败");
+        }
         int back = get(STREAM_MUSIC);
-        String s = "媒体流 " + mu + "%→" + pct + "%（读回 " + back + "%）";
+        String s = "媒体流 " + mu + "%→" + pct + "%（读回 " + back + "%），主增益 " + gain + "%→100%";
         Log.i(TAG, "guard: " + s);
         SessionLog.i("alarm vol guard: " + s);
         return s;
@@ -138,16 +254,31 @@ final class AlarmVol {
 
     /** 响铃结束（关闭 / 超时 / 被打断）时还原。幂等。 */
     static synchronized String restore() {
-        if (!sMusicTouched || sMusicOrig < 0) {
+        if (!sMusicTouched) {
             reset();
             return "";
         }
-        int want = sMusicOrig;
-        reset();
-        if (!set(STREAM_MUSIC, want)) {
-            return "";
+        try {
+            // 超时后先等那次下发落地；不能把旧 native 值当成新命令已取消。
+            settleNativeStep();
+            AudioManager a = am();
+            if (sMusicStepOrig > a.getStreamVolume(STREAM_MUSIC)) {
+                if (sMasterOrig > master()) {
+                    pendingNativeStep = a.getStreamVolume(STREAM_MUSIC);
+                    settleNativeStep();
+                }
+                if (!setMaster(sMasterOrig)) throw new IllegalStateException("主增益还原失败");
+                writeStep(a, sMusicStepOrig);
+            } else {
+                writeStep(a, sMusicStepOrig);
+                if (!setMaster(sMasterOrig)) throw new IllegalStateException("主增益还原失败");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "restore music: " + t);
+            return failed("音量还原未完成，保留当前主增益和快照待重试: " + t);
         }
-        String s = "媒体流还原 " + want + "%（读回 " + get(STREAM_MUSIC) + "%）";
+        String s = "媒体流还原第 " + sMusicStepOrig + " 档，主增益 " + sMasterOrig + "%";
+        reset();
         Log.i(TAG, "restore: " + s);
         SessionLog.i("alarm vol restore: " + s);
         return s;
@@ -160,12 +291,14 @@ final class AlarmVol {
      * 页面要的是「我的音乐音量」。device 在 status 里报这个，player 拿它覆盖音量显示。</p>
      */
     static synchronized int userMusic() {
-        return sMusicOrig >= 0 ? sMusicOrig : get(STREAM_MUSIC);
+        return sMusicTouched ? sMusicOrig : PlayerBridge.readSystemVolume();
     }
 
     private static void reset() {
         sMusicTouched = false;
         sMusicOrig = -1;
+        sMusicStepOrig = -1;
+        sMasterOrig = -1;
     }
 
     /**

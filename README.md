@@ -1,4 +1,4 @@
-# Phicomm R1 专用小智 —— V2.0.7 发布说明
+# Phicomm R1 专用小智 —— Peter-90 自用版（基于 V2.0.7）
 
 [![license: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-2f6f4e)](LICENSE)
 [![usage: personal / noncommercial](https://img.shields.io/badge/usage-personal%20%2F%20noncommercial-555)](NOTICE.md)
@@ -6,6 +6,30 @@
 > **仅供个人非商业使用**（PolyForm Noncommercial 1.0.0）：可以自用、改、给朋友，
 > **不可以**卖、不可以做收费刷机、不可以拿去做商业产品。原厂 APK 与反编译留档
 > 版权不归本项目所有，详见 [NOTICE.md](NOTICE.md)。
+
+## 本 fork 的修改（相对上游 V2.0.7）
+
+本分支基于 [shj4588/Phicomm_R1_XiaoZhi_Client 的 V2.0.7](https://github.com/shj4588/Phicomm_R1_XiaoZhi_Client/tree/V2.0.7)，
+同步基线为 [`4f4cc26`](https://github.com/shj4588/Phicomm_R1_XiaoZhi_Client/commit/4f4cc2692e1ce1d125d73c6fbc06a5a30b0be0f6)（2026-12-08 同步）。
+下表是本 fork 在该基线上的个人修改；后文的 V2.0.7 更新说明保留上游内容。
+
+| 修改点 | 实际行为与边界 | 主要源码 |
+|---|---|---|
+| 完善主动结束对话 | 本地按语音识别结果的最后一个非空分句整段匹配「再见」「关机」「退下」「不聊了」等结束词，避免「播放再见青春」「怎么关机」误触发。与云端 `self.r1session.quit` 共用收尾：停止语音上行、请求暂停媒体、等待回复播放收尾后退出，并取消旧的延迟起播任务；新唤醒可撤销尚未完成的退出。**「关机」只结束对话、暂停媒体，不关闭设备电源。** | `SessionController.java`、`XiaoZhiWs.java`、`PlayerBridge.java`、`XzBootstrap.java` |
+| 普通播放列表播完即停 | 在列表循环模式（`mode=2`）下，普通歌曲列表自然播完最后一首即停止，单首队列也不再无限重复；同时阻止队尾预缓冲第一首。**手动下一首仍可回卷；有声书/节目行保留回卷，让 device 继续拉取下一批。** | `PCtl.stopAtListEnd()`、`patch_list_end.py` |
+| 0–100% 音量细调 | 新增 `FineVolume`，以系统 15 档音量配合主增益，在原档位之间细调；网页支持滑块和整数输入，点「应用」才生效，未应用的编辑 3 秒后回退。语音音量与网页使用同一入口；独立 `/api/volume` 回读实际音量，启动时按保存状态恢复。 | `FineVolume.java`、`PCtl.java`、`WebSrv.java`、`Boot.java`、`player/ui/player.html` |
+| 闹钟与细调音量协同 | 响铃前保存媒体档位和主增益，关铃后恢复；主动调音量前先确认闹钟让路、旧音量恢复。等待底层音量回读后再调整主增益，失败返回明确错误并保留恢复信息。**闹钟自身仍按原系统档位设置，不提供 1% 铃声音量精调。** | `Alarm.java`、`AlarmVol.java`、`PlayerBridge.java`、`PCtl.prepareVolumeChange()` |
+| 构建输入同步 | 测试线与 V2.0.7 发布脚本都接入列表队尾补丁，更新音量/闹钟自检，并从网页源码重新生成内嵌 `Ui.java`。 | `build_v205.sh`、`build_pv81.sh`、两份 `build_rel_V207.sh`、`player/ui/gen_java.py` |
+
+### 使用与验证边界
+
+- **device 和 player 需要配套更新**，不要混用上游旧 player；语音音量依赖新 player 的百分比控制和 `/api/volume`。
+- 精细音量曲线针对已校准的 **15 档 R1 / Android 5.1 音频输出 2**；主增益会同时影响音乐、TTS 等音频。设备不匹配、接口不可用或回读失败时会报错，不保证其他固件/音频输出可用。
+- 网页调音量也需要 device 在线，以确认闹钟已经让路；小智停用或 `8088` 不可达时会明确报错，不能仅靠 player 单独调音量。
+- 结束词是内置规则，没有新增设置开关。正常退出复用已有 TTS 排空与超时保护；没有回复音频时约 8 秒兜底，缺少 `tts stop` 时等待约 3 秒静默及本地排空。
+- 本次同步发布源码与构建输入，**不包含新编译的 APK，也不代表已完成真机回归**。当前检查环境缺少 JDK/Android 构建依赖；部署前需补齐 [构建环境](04-build-scripts/环境说明.md)，编译两包并验证结束词、队尾停止、低音量、闹钟恢复及重启恢复。
+
+---
 
 本仓库是**源码与构建输入**，不是装机压缩包：
 
@@ -209,7 +233,8 @@ R1 作为 MCP 端点注册到小智服务端，工具分四组前缀：`self.r1p
 
 ## 项目地址
 
-https://github.com/shj4588/Phicomm_R1_XiaoZhi_Client
+- 本 fork：https://github.com/Peter-90/Phicomm_R1_XiaoZhi_Client
+- 上游项目：https://github.com/shj4588/Phicomm_R1_XiaoZhi_Client
 
 配套服务端（媒体库）：https://github.com/shj4588/MyXiaoZhi_MediaServer
 

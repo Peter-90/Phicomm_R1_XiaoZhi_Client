@@ -284,6 +284,18 @@ public final class WebSrv {
             json(os, statusJson().toString());
             return;
         }
+        // 独立读音量，避免 device 查询音量时再反代回 device 状态。
+        if (path.equals("/api/volume")) {
+            JSONObject v = new JSONObject();
+            int pct = FineVolume.percent();
+            v.put("ok", pct >= 0);
+            v.put("percent", pct);
+            v.put("step", PCtl.vol());
+            v.put("max", PCtl.volMax());
+            v.put("master", FineVolume.master());
+            json(os, v.toString());
+            return;
+        }
         /* ★ pl-1.6.66：收藏里「本地库没有、导入时也没搜过源」的那批歌，排进播放
            列表时拿的是占位地址 http://127.0.0.1:8080/r/fav?k=<key>。播到它时引擎
            来取 ⇒ 这时才回头问 device（op=fav_resolve）现搜一次，搜到就 302 跳到
@@ -1543,13 +1555,7 @@ public final class WebSrv {
                 }
                 return jsonOk(true, PCtl.playAt(i - 1));
             }
-            /* ★★ 音量量纲：页面滑块是**档位**（0..max，实测 15），但它发给后端的一直
-                 是**百分比**（与 device 8088 同构：`pct = val*100/max`）。
-                 而原厂 player 的音量就是系统 STREAM_MUSIC 档位 ⇒ 这里必须把百分比
-                 换算回档位再 setStreamVolume。pv1/pv2 直接把百分比当档位传
-                 （20% ⇒ setStreamVolume(20) ⇒ 被 clamp 成满档 15；更糟的是小于
-                 7% 的那些档位全部 clamp 成 0/1，回读后页面把滑块拽回 0）
-                 ⇒ 这就是「音量点了跳回 0」的根因。 */
+            /* 百分比通过系统档位 + 主增益细调，不能先取整成 15 档。 */
             if ("vol".equals(op)) {
                 int pct = -1;
                 try {
@@ -1557,11 +1563,13 @@ public final class WebSrv {
                 } catch (Throwable t) {
                     return jsonOk(false, "v 不是数字");
                 }
-                int mx = PCtl.volMax();
-                if (mx <= 0) {
-                    mx = 15;
-                }
-                return jsonOk(true, PCtl.setVol(Math.round(pct * mx / 100.0f)));
+                if (pct < 0 || pct > 100) return jsonOk(false, "音量需要 0~100");
+                String prepare = PCtl.prepareVolumeChange();
+                if (prepare != null) return jsonOk(false, prepare);
+                String result = PCtl.setVolPercent(pct);
+                JSONObject response = new JSONObject(jsonOk(result.startsWith("OK"), result));
+                response.put("percent", FineVolume.percent());
+                return response.toString();
             }
             /* 直设档位（0..max），curl 调试 / 日后精确控制用 */
             if ("volstep".equals(op)) {
@@ -1571,7 +1579,11 @@ public final class WebSrv {
                 } catch (Throwable t) {
                     return jsonOk(false, "v 不是数字");
                 }
-                return jsonOk(true, PCtl.setVol(v));
+                if (v < 0 || v > PCtl.volMax()) return jsonOk(false, "音量档位超出范围");
+                String prepare = PCtl.prepareVolumeChange();
+                if (prepare != null) return jsonOk(false, prepare);
+                String result = PCtl.setVol(v);
+                return jsonOk(result.startsWith("OK"), result);
             }
             /* ★ pl-1.6.12：拖动进度条 —— 跳到 ms 毫秒处。
                原厂 AIDL 里本来没有 seek，是我们在 smali 上新增的事务 0x15
@@ -1949,21 +1961,23 @@ public final class WebSrv {
                「正在播放」页据此同步显示推流曲目 —— 推流走 :DlnaPlayer 独立引擎，
                本地队列是空的，不读这里页面就显示「未播放」） */
             m.put("ext", Ext.snap());
-            /* 音量：与 device 同构对外给**百分比**（页面按 volume*max/100 还原档位），
-               另外把真实档位 volStep / 满档 volMax 也带上，方便直接核对。 */
+            /* volume 为实际百分比，volStep/volMax 保留底层档位用于诊断。 */
             int vs = PCtl.vol();
             int vm = PCtl.volMax();
+            int volumePct = FineVolume.percent();
             /* ★ pl-1.6.89：响铃期间 device 会把媒体流<b>设成闹钟音量</b>（那是铃声的音量）。
                播放界面是给音乐用的 —— 只该显示<b>用户自己的音乐音量</b>，否则闹钟一响
                音量条就自己跳上去。device 在 status 里报「设之前的原值」（musicVolUser），
                这里用它覆盖；不是响铃态就一动不动。 */
             int userPct = o.optInt("musicVolUser", -1);
             if (o.optBoolean("ringVolOn", false) && userPct >= 0 && vm > 0) {
-                vs = Math.round(userPct * vm / 100.0f);
+                volumePct = userPct;
             }
             m.put("volStep", vs);
             m.put("volMax", vm);
-            m.put("volume", (vm > 0 && vs >= 0) ? Math.round(vs * 100.0f / vm) : vs);
+            m.put("volume", volumePct);
+            m.put("volMaster", FineVolume.master());
+            m.put("volFine", true);
             JSONObject qb = PCtl.queueBrief();
             m.put("curIdx", qb.optInt("cur", -1));
             m.put("qTotal", qb.optInt("total", 0));

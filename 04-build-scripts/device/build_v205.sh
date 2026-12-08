@@ -2350,7 +2350,7 @@ chk('AlarmVol', vol, '媒体流常量',      'STREAM_MUSIC = AudioManager.STREAM
 chk('AlarmVol', vol, '读百分比',        'static int get(int stream)')
 chk('AlarmVol', vol, '保底抬量(媒体流)', 'static synchronized String guard(int pct)')
 chk('AlarmVol', vol, '关闭还原',        'static synchronized String restore()')
-chk('AlarmVol', vol, '只还原动过的',    'if (!sMusicTouched || sMusicOrig < 0)')
+chk('AlarmVol', vol, '只还原动过的',    'if (!sMusicTouched)')
 chk('AlarmVol', vol, '状态文本',        'static String desc()')
 chk('AlarmVol', vol, '欠还原查询',      'static synchronized boolean isTouched()')
 
