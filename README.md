@@ -1,4 +1,4 @@
-# Phicomm R1 专用小智 —— Peter-90 自用版（基于 V2.0.7）
+# Phicomm R1 专用小智 —— Peter-90 自用版（V2.0.8 应用源码）
 
 [![license: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-2f6f4e)](LICENSE)
 [![usage: personal / noncommercial](https://img.shields.io/badge/usage-personal%20%2F%20noncommercial-555)](NOTICE.md)
@@ -7,11 +7,15 @@
 > **不可以**卖、不可以做收费刷机、不可以拿去做商业产品。原厂 APK 与反编译留档
 > 版权不归本项目所有，详见 [NOTICE.md](NOTICE.md)。
 
-## 本 fork 的修改（相对上游 V2.0.7）
+## V2.0.8-source 同步范围
 
-本分支基于 [shj4588/Phicomm_R1_XiaoZhi_Client 的 V2.0.7](https://github.com/shj4588/Phicomm_R1_XiaoZhi_Client/tree/V2.0.7)，
-同步基线为 [`4f4cc26`](https://github.com/shj4588/Phicomm_R1_XiaoZhi_Client/commit/4f4cc2692e1ce1d125d73c6fbc06a5a30b0be0f6)（2026-12-08 同步）。
-下表是本 fork 在该基线上的个人修改；后文的 V2.0.7 更新说明保留上游内容。
+本分支在自用版 [`1319e99`](https://github.com/Peter-90/Phicomm_R1_XiaoZhi_Client/commit/1319e997d73ea5afeb9a855070134c0fbc850566) 上合入上游 [V2.0.8_Release · `3c639c3`](https://github.com/shj4588/Phicomm_R1_XiaoZhi_Client/commit/3c639c35e55f9d8edca242cba6ea447dd025e5c3) 的 Java 和网页改动。**这是应用源码分支，不是安装包。** 源码版本为 device `1.3.375`、player `pl-1.6.171`。
+
+- 大曲库支持按需搜索和随机取歌，本地书单支持分页；旧服务端不返回 `light` 时仍按完整索引读取。
+- 支持 OpenList 分享源、逐行编辑音乐源、曲库快照恢复，以及长按歌词手动匹配和恢复自动匹配。
+- `random` / `play_song` 等待本地分页期间如果收到主动告别，返回后取消该次播放，不影响后续新请求。
+
+## 保留的自用功能
 
 | 修改点 | 实际行为与边界 | 主要源码 |
 |---|---|---|
@@ -19,7 +23,7 @@
 | 普通播放列表播完即停 | 在列表循环模式（`mode=2`）下，普通歌曲列表自然播完最后一首即停止，单首队列也不再无限重复；同时阻止队尾预缓冲第一首。**手动下一首仍可回卷；有声书/节目行保留回卷，让 device 继续拉取下一批。** | `PCtl.stopAtListEnd()`、`patch_list_end.py` |
 | 0–100% 音量细调 | 新增 `FineVolume`，以系统 15 档音量配合主增益，在原档位之间细调；网页支持滑块和整数输入，点「应用」才生效，未应用的编辑 3 秒后回退。语音音量与网页使用同一入口；独立 `/api/volume` 回读实际音量，启动时按保存状态恢复。 | `FineVolume.java`、`PCtl.java`、`WebSrv.java`、`Boot.java`、`player/ui/player.html` |
 | 闹钟与细调音量协同 | 响铃前保存媒体档位和主增益，关铃后恢复；主动调音量前先确认闹钟让路、旧音量恢复。等待底层音量回读后再调整主增益，失败返回明确错误并保留恢复信息。**闹钟自身仍按原系统档位设置，不提供 1% 铃声音量精调。** | `Alarm.java`、`AlarmVol.java`、`PlayerBridge.java`、`PCtl.prepareVolumeChange()` |
-| 构建输入同步 | 测试线与 V2.0.7 发布脚本都接入列表队尾补丁，更新音量/闹钟自检，并从网页源码重新生成内嵌 `Ui.java`。 | `build_v205.sh`、`build_pv81.sh`、两份 `build_rel_V207.sh`、`player/ui/gen_java.py` |
+| 网页与内嵌页面一致 | 在同一份网页里保留百分比音量和新版曲库、书单、歌词操作，再生成内嵌页面。 | `player/ui/player.html`、`player/ui/gen_java.py`、`Ui.java` |
 
 ### 使用与验证边界
 
@@ -27,9 +31,11 @@
 - 精细音量曲线针对已校准的 **15 档 R1 / Android 5.1 音频输出 2**；主增益会同时影响音乐、TTS 等音频。设备不匹配、接口不可用或回读失败时会报错，不保证其他固件/音频输出可用。
 - 网页调音量也需要 device 在线，以确认闹钟已经让路；小智停用或 `8088` 不可达时会明确报错，不能仅靠 player 单独调音量。
 - 结束词是内置规则，没有新增设置开关。正常退出复用已有 TTS 排空与超时保护；没有回复音频时约 8 秒兜底，缺少 `tts stop` 时等待约 3 秒静默及本地排空。
-- 本次同步发布源码与构建输入，**不包含新编译的 APK，也不代表已完成真机回归**。当前检查环境缺少 JDK/Android 构建依赖；部署前需补齐 [构建环境](04-build-scripts/环境说明.md)，编译两包并验证结束词、队尾停止、低音量、闹钟恢复及重启恢复。
+- 未同步 APK 打包和安装流程。离线逻辑测试不等于实机验证，音频、闹钟、语音会话和媒体服务器联调仍需真机确认。
 
 ---
+
+## V2.0.7 历史说明（下方版本和安装信息不适用于本源码分支）
 
 本仓库是**源码与构建输入**，不是装机压缩包：
 
