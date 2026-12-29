@@ -48,7 +48,7 @@ public final class FineVolume {
             apply(audio, step, master);
             Boot.log("fine volume restored: step=" + step + " master=" + master);
         } catch (Throwable error) {
-            String rollback = oldMaster >= 0 ? rollback(audio, oldStep, oldMaster) : "";
+            String rollback = oldMaster >= 0 ? rollback(audio, oldStep, oldMaster, error) : "";
             Boot.log("ERR fine volume restore: " + reason(error) + rollback);
         }
     }
@@ -59,7 +59,7 @@ public final class FineVolume {
         try {
             AudioManager audio = calibratedAudio();
             int step = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
-            if (step < 0 || step > 15) return -1;
+            if (step < 0 || step > 15 || nativeStep(checkedOutput()) != step) return -1;
             double gain = CURVE[step] * readMaster(audio) / 100.0;
             if (gain <= CURVE[1]) return (int) Math.round(7.0 * gain / CURVE[1]);
             for (int upper = 2; upper <= 15; upper++) {
@@ -140,7 +140,7 @@ public final class FineVolume {
             Boot.log(result + "（系统 " + step + "/15，主增益 " + master + "%）");
             return result;
         } catch (Throwable error) {
-            String rollback = rollback(audio, oldStep, oldMaster);
+            String rollback = rollback(audio, oldStep, oldMaster, error);
             if (saving) {
                 try {
                     SharedPreferences.Editor edit = prefs.edit();
@@ -157,10 +157,7 @@ public final class FineVolume {
 
     /** 先等待上次下发落地；降档必须观察到 Flinger 实际增益后才能抬主增益。 */
     private static void apply(AudioManager audio, int step, int master) throws Exception {
-        if (pendingNativeStep >= 0) {
-            awaitNativeStep(pendingNativeStep);
-            pendingNativeStep = -1;
-        }
+        confirmPendingStep();
         int current = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
         if (step > current) {
             if (master > readMaster(audio)) writeStep(audio, current);
@@ -170,25 +167,70 @@ public final class FineVolume {
             writeStep(audio, step);
             writeMaster(audio, master);
         }
-        if (audio.getStreamVolume(AudioManager.STREAM_MUSIC) != step || readMaster(audio) != master) {
+        requireStep(audio, step);
+        if (readMaster(audio) != master) {
             throw new IllegalStateException("音量最终回读不一致");
         }
     }
 
     private static void writeStep(AudioManager audio, int step) throws Exception {
-        if (audio.getStreamVolume(AudioManager.STREAM_MUSIC) != step) {
-            audio.setStreamVolume(AudioManager.STREAM_MUSIC, step, 0);
+        if (audio.getStreamVolume(AudioManager.STREAM_MUSIC) == step) {
+            int actual = awaitNativeStep(step);
+            requireStep(audio, step);
+            if (actual == step) return;
+            // 同档写入可能被系统忽略。仅当整个等待期都稳定在更高的已知档位时，
+            // 先降一档并确认，再恢复目标。静音、未知曲线或外部调档均不试探。
+            if (step == 0 || actual < step) throw timeout(step);
+            sendStep(audio, step - 1);
         }
-        if (audio.getStreamVolume(AudioManager.STREAM_MUSIC) != step) {
-            throw new IllegalStateException("系统档位回读不一致");
-        }
+        sendStep(audio, step);
+    }
+
+    private static void sendStep(AudioManager audio, int step) throws Exception {
+        audio.setStreamVolume(AudioManager.STREAM_MUSIC, step, 0);
         pendingNativeStep = step;
-        awaitNativeStep(step);
+        confirmPendingStep();
+        requireStep(audio, step);
+    }
+
+    /** 等待期间的外部调档（尤其是静音）不能用旧音量覆盖。 */
+    private static final class StepChanged extends IllegalStateException {
+        StepChanged() { super("系统档位回读不一致"); }
+    }
+
+    private static void requireStep(AudioManager audio, int step) {
+        if (audio.getStreamVolume(AudioManager.STREAM_MUSIC) != step) {
+            throw new StepChanged();
+        }
+    }
+
+    /** 只有实际发出的命令可能晚到；超时后不得越过它去抬主增益。 */
+    private static void confirmPendingStep() throws Exception {
+        if (pendingNativeStep < 0) return;
+        if (awaitNativeStep(pendingNativeStep) != pendingNativeStep) throw timeout(pendingNativeStep);
         pendingNativeStep = -1;
     }
 
+    private static IllegalStateException timeout(int step) {
+        return new IllegalStateException("底层音量回读超时（第 " + step + " 档）");
+    }
+
+    /** 命中即返回；超时只返回全程稳定的档位，波动或未校准的读数返回 -1。 */
+    private static int awaitNativeStep(int step) throws Exception {
+        IBinder flinger = checkedOutput();
+        long deadline = SystemClock.uptimeMillis() + 750L;
+        int stable = nativeStep(flinger);
+        int current = stable;
+        while (current != step && SystemClock.uptimeMillis() < deadline) {
+            Thread.sleep(5L);
+            current = nativeStep(flinger);
+            if (current != stable) stable = -1;
+        }
+        return current == step ? step : stable;
+    }
+
     /** Android 5.1 IAudioFlinger 原生 Parcel，无 Java exception header；仅本机 output 2。 */
-    private static void awaitNativeStep(int step) throws Exception {
+    private static IBinder checkedOutput() throws Exception {
         IBinder flinger = (IBinder) Class.forName("android.os.ServiceManager")
                 .getMethod("getService", String.class).invoke(null, "media.audio_flinger");
         if (flinger == null) throw new IllegalStateException("AudioFlinger 不可用");
@@ -199,31 +241,30 @@ public final class FineVolume {
             if (!flinger.transact(6, data, reply, 0) || reply.dataAvail() != 8 || reply.readLong() <= 0) {
                 throw new IllegalStateException("已校准的音频输出 2 不可用");
             }
+            return flinger;
         } finally {
             reply.recycle(); data.recycle();
         }
-        long deadline = SystemClock.uptimeMillis() + 750L;
-        double expected = CURVE[step];
-        while (true) {
-            data = Parcel.obtain(); reply = Parcel.obtain();
-            try {
-                data.writeInterfaceToken("android.media.IAudioFlinger");
-                data.writeInt(AudioManager.STREAM_MUSIC); data.writeInt(2);
-                if (!flinger.transact(14, data, reply, 0) || reply.dataAvail() != 4) {
-                    throw new IllegalStateException("AudioFlinger 音量回读失败");
-                }
-                float value = reply.readFloat();
-                if (Float.isNaN(value) || value < 0.0f || value > 1.0f) {
-                    throw new IllegalStateException("AudioFlinger 音量无效");
-                }
-                if (Math.abs(value - expected) <= Math.max(1e-7, expected * 1e-5)) return;
-            } finally {
-                reply.recycle(); data.recycle();
+    }
+
+    private static int nativeStep(IBinder flinger) throws Exception {
+        Parcel data = Parcel.obtain(), reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken("android.media.IAudioFlinger");
+            data.writeInt(AudioManager.STREAM_MUSIC); data.writeInt(2);
+            if (!flinger.transact(14, data, reply, 0) || reply.dataAvail() != 4) {
+                throw new IllegalStateException("AudioFlinger 音量回读失败");
             }
-            if (SystemClock.uptimeMillis() >= deadline) {
-                throw new IllegalStateException("底层音量回读超时（第 " + step + " 档）");
+            float value = reply.readFloat();
+            if (Float.isNaN(value) || value < 0.0f || value > 1.0f) {
+                throw new IllegalStateException("AudioFlinger 音量无效");
             }
-            Thread.sleep(5L);
+            for (int i = 0; i < CURVE.length; i++) {
+                if (Math.abs(value - CURVE[i]) <= Math.max(1e-7, CURVE[i] * 1e-5)) return i;
+            }
+            return -1;
+        } finally {
+            reply.recycle(); data.recycle();
         }
     }
 
@@ -271,12 +312,16 @@ public final class FineVolume {
         return Math.round(step * 100.0f / 15);
     }
 
-    private static String rollback(AudioManager audio, int step, int master) {
+    private static String rollback(AudioManager audio, int step, int master, Throwable cause) {
         try {
             if (pendingNativeStep >= 0) {
                 // 旧 native 值不能证明队列里的新档位已取消；只允许进一步衰减。
                 writeMaster(audio, Math.min(readMaster(audio), master));
                 return "; 底层下发尚未确认，保留较低主增益，未回滚档位；请重试";
+            }
+            if (cause instanceof StepChanged) return "; 档位已变化，保留当前设置";
+            if (audio.getStreamVolume(AudioManager.STREAM_MUSIC) == step && readMaster(audio) == master) {
+                return "; 系统档位与主增益未变化";
             }
             apply(audio, step, master);
             return "; 已回滚原音量";
