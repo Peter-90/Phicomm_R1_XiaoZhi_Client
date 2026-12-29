@@ -3103,6 +3103,99 @@ public final class PlayerBridge {
         }
     }
 
+    // R1 同步脚本按约 200 字节/条控制曲库。沿用 4 MiB 读取预算，另限制跨查询驻留量。
+    private static final int LOCAL_SEARCH_MAX = 20000;
+
+    /** limit=0 供儿童点播和网页「不限制」使用。只拉命中页；全部校验成功才分配曲库序号。 */
+    private static List<Integer> fetchLocalSearch(String key) throws Exception {
+        int version = sIdxVer;
+        String base = sLocalApiBase;
+        if (base == null || base.length() == 0) base = nasBase();
+        if (base == null || base.length() == 0) throw new Exception("本地曲库地址不可用");
+        String api = base.endsWith("/api/lib/local") ? base
+                : base + (base.endsWith("/") ? "" : "/") + "api/lib/local";
+        String query = key.length() == 0 ? "" : "&q=" + URLEncoder.encode(key, "UTF-8");
+        long until = System.nanoTime() + 12000000000L;
+        int remaining = 4 * 1024 * 1024;
+        int total = -1;
+        LinkedHashMap<String, String[]> rows = new LinkedHashMap<String, String[]>();
+        for (int page = 1; ; page++) {
+            long ms = (until - System.nanoTime()) / 1000000L;
+            if (ms <= 0) throw new Exception("本地曲库查询超时，请缩小搜索范围");
+            String raw;
+            try {
+                raw = httpGet(api + "?size=500&page=" + page + query,
+                        (int) Math.min(ms, 6000L), remaining, ms);
+            } catch (Exception ex) {
+                // httpGet 的异常可能带完整源地址，不能直接放进控制台响应。
+                throw new Exception("本地曲库第 " + page + " 页读取失败，请重试或缩小范围", ex);
+            }
+            remaining -= raw.getBytes("UTF-8").length;
+            if (remaining < 0 || System.nanoTime() >= until) throw new Exception("本地曲库超过读取预算");
+            JSONObject data = new JSONObject(raw);
+            if (page == 1 && data.optBoolean("off", false)) return new ArrayList<Integer>();
+            if (page == 1) total = data.optInt("total", -1);
+            JSONArray list = data.optJSONArray("list");
+            if (!data.optBoolean("ok", true) || total < 0 || total > LOCAL_SEARCH_MAX
+                    || data.optInt("page", -1) != page || data.optInt("total", -1) != total
+                    || list == null || list.length() > 500 || (total > 0 && list.length() == 0)) {
+                throw new Exception("本地曲库分页异常或超出容量，请缩小搜索范围后重试");
+            }
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject t = list.optJSONObject(i);
+                String url = jstr(t, "url");
+                if (url.length() == 0 || rows.containsKey(url)) throw new Exception("本地曲库条目缺失或重复，请刷新");
+                rows.put(url, new String[]{jstr(t, "title"), jstr(t, "artist"), jstr(t, "file"),
+                        url, jstr(t, "album"), "", "", "localsearch"});
+            }
+            if (rows.size() > total || data.optBoolean("hasMore", false) != (rows.size() < total)) {
+                throw new Exception("本地曲库分页不完整，请刷新");
+            }
+            if (rows.size() == total) return pinLocalSearch(rows, version);
+            if (remaining == 0) throw new Exception("本地曲库超过读取预算");
+        }
+    }
+
+    /** 按本地 URL 复用序号。只在末尾新增，不能让已有网页结果和 lastIdx 指向别的歌。 */
+    private static synchronized List<Integer> pinLocalSearch(LinkedHashMap<String, String[]> rows,
+                                                             int version) throws Exception {
+        synchronized (tracks) {
+            if (!sIndexLight || sIdxVer != version) throw new Exception("曲库已刷新，请重新搜索");
+            long chars = 0;
+            Map<String, Integer> saved = new HashMap<String, Integer>();
+            for (int i = 0; i < tracks.size(); i++) {
+                String[] e = tracks.get(i);
+                if (e == null || e.length < 8 || !"localsearch".equals(e[7])) continue;
+                saved.put(e[3], Integer.valueOf(i));
+                if (!rows.containsKey(e[3])) chars += localSearchChars(e);
+            }
+            int count = saved.size();
+            for (String[] e : rows.values()) {
+                if (!saved.containsKey(e[3])) count++;
+                chars += localSearchChars(e);
+            }
+            if (count > LOCAL_SEARCH_MAX || chars > 4 * 1024 * 1024) {
+                throw new Exception("本地搜索缓存已满，请刷新音乐源后重试");
+            }
+            List<Integer> hits = new ArrayList<Integer>(rows.size());
+            for (String[] e : rows.values()) {
+                Integer pos = saved.get(e[3]);
+                if (pos == null) {
+                    pos = Integer.valueOf(tracks.size());
+                    tracks.add(e);
+                } else {
+                    tracks.set(pos.intValue(), e); // 媒体文件没换地址，但标题或分类可能已变更
+                }
+                hits.add(pos);
+            }
+            return hits;
+        }
+    }
+
+    private static int localSearchChars(String[] row) {
+        return row[0].length() + row[1].length() + row[2].length() + row[3].length() + row[4].length();
+    }
+
     /** v1.3.371：把按需拉来的本地曲目 append 进 tracks；via 标 "localpage"/"rand"，
      *  复用在线 append 的额度与回收机制（evictOldestOnline 认 online/rand，这里额外认
      *  localpage），并做同名同歌手去重。返回新入库条目的下标。 */
@@ -3112,9 +3205,10 @@ public final class PlayerBridge {
             return out;
         }
         synchronized (tracks) {
+            List<Integer> reuse = new ArrayList<Integer>();
             int need = onlineAppends + items.size() - ONLINE_APPEND_CAP;
             if (need > 0) {
-                int freed = evictOldestOnline(Math.max(ONLINE_APPEND_CAP / 2, need));
+                int freed = evictOldestOnline(Math.max(ONLINE_APPEND_CAP / 2, need), reuse);
                 onlineAppends = countOnlineAppends();
                 SessionLog.i("local page append 回收最早 " + freed + " 条（额度 " + ONLINE_APPEND_CAP + "）");
             }
@@ -3123,25 +3217,23 @@ public final class PlayerBridge {
                 if (it == null) {
                     continue;
                 }
-                int ex = findSameOnline(it);
+                int ex = findLocalPageUrl(it[3]);
                 if (ex >= 0) {
                     Integer k = Integer.valueOf(ex);
+                    reuse.remove(k);
                     if (!out.contains(k)) {
                         out.add(k);
                     }
                     continue;
-                }
-                if (onlineAppends >= ONLINE_APPEND_CAP) {
-                    break;
                 }
                 // 打上 via 标记（第 8 位），让回收/统计把它当「非本地段」的 append
                 String[] tagged = new String[]{
                         it[0], it[1], it[2], it[3],
                         it.length > 4 ? it[4] : "", it.length > 5 ? it[5] : "",
                         it.length > 6 ? it[6] : "", via};
-                tracks.add(tagged);
-                out.add(Integer.valueOf(tracks.size() - 1));
-                onlineAppends++;
+                int pos = storeAppend(tagged, reuse);
+                if (pos < 0) break;
+                out.add(Integer.valueOf(pos));
             }
         }
         return out;
@@ -3690,6 +3782,7 @@ public final class PlayerBridge {
             return out;
         }
         synchronized (tracks) {
+            List<Integer> reuse = new ArrayList<Integer>();
             // v1.3.186 ★：判据从「已超额」改成「本次装不下」。
             //   只判 onlineAppends > CAP 会留个半死的边界：额度恰好停在 400 时不回收，
             //   而下面的循环 400<=400 只加 1 条就到 401 ⇒ 用户点「周杰伦」只播 1 首，
@@ -3697,7 +3790,7 @@ public final class PlayerBridge {
             int need = onlineAppends + items.size() - ONLINE_APPEND_CAP;
             if (need > 0) {
                 // 一次多回收一点（至少半个额度）摊销成本，但必须覆盖本次缺口
-                int freed = evictOldestOnline(Math.max(ONLINE_APPEND_CAP / 2, need));
+                int freed = evictOldestOnline(Math.max(ONLINE_APPEND_CAP / 2, need), reuse);
                 // 计数以库里真实条目为准 —— loadIndex 重建过 / 有些 append 不是
                 // online/rand 时，counter 会和实际条目漂移，重数一遍最稳。
                 onlineAppends = countOnlineAppends();
@@ -3721,18 +3814,16 @@ public final class PlayerBridge {
                 int ex = findSameOnline(it);
                 if (ex >= 0) {
                     Integer k = Integer.valueOf(ex);
+                    reuse.remove(k);
                     if (!out.contains(k)) {
                         out.add(k);
                     }
                     reused++;
                     continue;
                 }
-                if (onlineAppends >= ONLINE_APPEND_CAP) {
-                    break;
-                }
-                tracks.add(it);
-                out.add(Integer.valueOf(tracks.size() - 1));
-                onlineAppends++;
+                int pos = storeAppend(it, reuse);
+                if (pos < 0) break;
+                out.add(Integer.valueOf(pos));
                 added++;
             }
             if (reused > 0) {
@@ -3747,28 +3838,51 @@ public final class PlayerBridge {
         return out;
     }
 
-    /**
-     * v1.3.186：删掉**最早收录**的在线 append 条目，腾额度。
-     *
-     * <p>只认 {@code via=online/rand}（真 append 的在线歌）：它们全部位于
-     * 「本地段 + 池段」之后的**尾部、按收录顺序排列** ⇒ 从头扫等于删最老的，
-     * 本地段与 pool 段的下标一个不动，调用方手里已算好的命中下标不受影响。
-     * player 队列持条目值拷贝 ⇒ 回收不影响正在播；被回收的歌下次照样能搜到。</p>
-     *
-     * @return 实际删掉几条
-     */
-    private static int evictOldestOnline(int target) {
+    /** 固定搜索序号之前的临时条目只能原位复用，不能 remove 导致后面的序号整体前移。 */
+    private static int evictOldestOnline(int target, List<Integer> reuse) {
+        int lastFixed = tracks.size() - 1;
+        for (; lastFixed >= 0; lastFixed--) {
+            String[] e = tracks.get(lastFixed);
+            if (e != null && e.length > 7 && "localsearch".equals(e[7])) break;
+        }
         int freed = 0;
-        for (int i = 0; i < tracks.size() && freed < target; ) {
+        for (int i = 0; i < tracks.size() && freed + reuse.size() < target; ) {
             String[] e = tracks.get(i);
             if (e != null && e.length > 7 && e[7] != null && isAppendedVia(e[7])) {
-                tracks.remove(i);
-                freed++;
+                if (i < lastFixed) {
+                    reuse.add(Integer.valueOf(i++));
+                } else {
+                    tracks.remove(i);
+                    freed++;
+                }
             } else {
                 i++;
             }
         }
         return freed;
+    }
+
+    /** 仅在持有 tracks 锁时使用；优先填回收位，不计作新增。 */
+    private static int storeAppend(String[] row, List<Integer> reuse) {
+        if (!reuse.isEmpty()) {
+            int pos = reuse.remove(0).intValue();
+            tracks.set(pos, row);
+            return pos;
+        }
+        if (onlineAppends >= ONLINE_APPEND_CAP) return -1;
+        tracks.add(row);
+        onlineAppends++;
+        return tracks.size() - 1;
+    }
+
+    /** 本地同名单集按 URL 去重，不借用在线池的同名歌曲。 */
+    private static int findLocalPageUrl(String url) {
+        for (int i = 0; i < tracks.size(); i++) {
+            String[] e = tracks.get(i);
+            if (e != null && e.length > 7 && ("localpage".equals(e[7]) || "localsearch".equals(e[7]))
+                    && url.equals(e[3])) return i;
+        }
+        return -1;
     }
 
     /** v1.3.371：append 段 via 判据（online=在线搜 / rand=在线随机 / localpage=本地按需拉），
@@ -3808,7 +3922,8 @@ public final class PlayerBridge {
         String a = songKey(it[1]);
         for (int i = 0; i < tracks.size(); i++) {
             String[] e = tracks.get(i);
-            if (e == null || e.length < 8 || e[7] == null || e[7].length() == 0) {
+            if (e == null || e.length < 8 || e[7] == null || e[7].length() == 0
+                    || "localsearch".equals(e[7]) || "localpage".equals(e[7])) {
                 continue;
             }
             if (t.equals(songKey(e[0])) && a.equals(songKey(e[1]))) {
@@ -5323,7 +5438,8 @@ public final class PlayerBridge {
                    append 进 tracks 后返回下标，直接作为结果 —— 这些条目 via=localpage
                    是本地真身，不再按 via 过滤（过滤只针对在线 append）。
                    ★ 老服务端不认 light ⇒ sIndexLight=false ⇒ 下面老逻辑一字不动。 */
-                hits = localFetchPage(key.length() > 0 ? key : null, false);
+                hits = lim <= 0 ? fetchLocalSearch(key)
+                        : localFetchPage(key.length() > 0 ? key : null, false);
                 // ★ v1.3.373：音乐源里直接填 OpenList 分享链接时，那批曲目是**并入本地段**
                 //   进内存的（via 空），而上面现拉的 /api/lib/local 只覆盖服务端本地库。
                 //   把内存里 via 空且命中 key 的条目补进结果（去重），Web 搜索也能搜到分享里的歌。
@@ -5342,8 +5458,7 @@ public final class PlayerBridge {
                     Integer ix = Integer.valueOf(i);
                     if (!hits.contains(ix)) hits.add(ix);
                 }
-                // 空词（列全部）在 light 下也现拉一批（服务端 size=50），够用；
-                // shuffle 仍由下面统一处理。hits 已是本地条目下标，跳过 via 过滤。
+                // 有上限时保留原来的候选页；不限量时已取完所有匹配页。洗牌仍统一处理。
             } else if (key.length() == 0) {
                 // 空关键词 ⇒ 全库（按下标原序）
                 // ★ v1.3.181：只列**本地**。在线歌播过一次就会 append 进 tracks

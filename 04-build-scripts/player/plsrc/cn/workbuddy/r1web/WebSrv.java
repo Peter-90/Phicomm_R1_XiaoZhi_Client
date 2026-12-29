@@ -392,13 +392,15 @@ public final class WebSrv {
                「留空搜索每次都是那几首」，而 8088 直连一切正常（反代漏参的老坑，
                这次轮到自己踩）。★ 以后加新搜索参数，记得同步这里。 */
             String sh = def(q.get("shuffle"), "");
+            // 不限量本地查询会读取多页，给 device 的 12 秒预算留出回传时间。
+            int localMs = atoi(q.get("limit"), 60) <= 0 ? 16000 : 8000;
             String r = Proxy.get("/api/search?k=" + enc(def(q.get("k"), ""))
                     + "&limit=" + def(q.get("limit"), "60")
                     + (ol.length() > 0 ? "&online=" + enc(ol) : "")
                     + (rd.length() > 0 ? "&random=" + enc(rd) : "")
                     + (lim2.length() > 0 ? "&olimit=" + enc(lim2) : "")
                     + (sh.length() > 0 ? "&shuffle=" + enc(sh) : ""),
-                    (ol.length() > 0 || rd.length() > 0) ? 25000 : 8000);
+                    (ol.length() > 0 || rd.length() > 0) ? 25000 : localMs);
             if (r != null) {
                 json(os, r);
                 return;
