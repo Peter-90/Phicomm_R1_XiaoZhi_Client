@@ -6,6 +6,7 @@ import android.media.AudioManager;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.SystemClock;
+import org.json.JSONObject;
 
 /**
  * R1 的真实百分比音量：保留原 15 档锚点，在相邻档之间使用系统主增益衰减。
@@ -31,6 +32,7 @@ public final class FineVolume {
     public static synchronized void init(Context context) {
         if (app != null) return;
         app = context.getApplicationContext();
+        new IdleWatch().start();
         AudioManager audio = null;
         int oldStep = -1, oldMaster = -1;
         try {
@@ -51,6 +53,86 @@ public final class FineVolume {
             String rollback = oldMaster >= 0 ? rollback(audio, oldStep, oldMaster, error) : "";
             Boot.log("ERR fine volume restore: " + reason(error) + rollback);
         }
+    }
+
+    /** 只观察本机播放器从播放转为空闲的几秒；每次停播最多校正一次，网页轮询不触发写入。 */
+    private static final class IdleWatch extends Thread {
+        private int idleTicks = -1;
+
+        IdleWatch() {
+            super("r1-volume-idle");
+            setDaemon(true);
+        }
+
+        @Override public void run() {
+            while (!isInterrupted()) {
+                try {
+                    Thread.sleep(750L);
+                    sample();
+                } catch (InterruptedException stop) {
+                    return;
+                } catch (Exception error) {
+                    idleTicks = -1;
+                    Boot.log("fine volume idle: " + reason(error));
+                }
+            }
+        }
+
+        void sample() throws Exception {
+            AudioManager audio = audio();
+            if (audio.isMusicActive()) {
+                if (idleTicks >= 0 || PCtl.isPlaying()) idleTicks = 0;
+                return;
+            }
+            if (idleTicks < 0 || ++idleTicks < 2) return;
+            // 有的路由在待机后才漂移。回读仍正常时再观察几拍，不在空闲期一直纠偏。
+            if (!observeIdle(audio) || idleTicks >= 6) idleTicks = -1;
+        }
+    }
+
+    /** 仅当读数仍与已保存的细调一致时继续观察。失配只处理稳定偏高，不改主增益或偏好。 */
+    private static boolean observeIdle(AudioManager audio) throws Exception {
+        int step, master;
+        synchronized (FineVolume.class) {
+            SharedPreferences prefs = preferences();
+            step = prefs.getInt("step", -1);
+            master = prefs.getInt("master", -1);
+            // 不把 1 档降至 0，避免无法区分临时降档与外部静音。
+            if (step < 2 || step >= 15 || master <= 0 || master > 100
+                    || !stillIdle(audio, step, master)) return false;
+        }
+        // 等待和回环 HTTP 都不持锁：闹钟进程可能反向读取播放器音量。
+        int actual = awaitNativeStep(step);
+        if (actual == step) return true;
+        if (actual < step || Bt.a2dpConnected()) return false;
+        String reply = Proxy.get("/api/alarm", 1200);
+        if (reply == null) return false;
+        JSONObject alarm = new JSONObject(reply);
+        if (!alarm.optBoolean("ok", false) || alarm.optBoolean("ringVolOn", true)
+                || !alarm.optString("ring", "?").isEmpty()) return false;
+        synchronized (FineVolume.class) {
+            if (Bt.a2dpConnected() || nativeStep(checkedOutput()) != actual
+                    || !stillIdle(audio, step, master)) return false;
+            sendStep(audio, step - 1);
+            // 第一段确认期间用户可能恢复播放、静音或调档；不能再用旧目标覆盖。
+            if (Bt.a2dpConnected() || nativeStep(checkedOutput()) != step - 1
+                    || audio.isMusicActive() || readMaster(audio) != master) {
+                Boot.log("fine volume idle: 路由、播放或增益已变化，停止校正");
+                return false;
+            }
+            requireStep(audio, step - 1);
+            sendStep(audio, step);
+            Boot.log("fine volume idle: " + actual + " -> " + step);
+            return false;
+        }
+    }
+
+    private static boolean stillIdle(AudioManager audio, int step, int master) throws Exception {
+        return pendingNativeStep < 0 && !audio.isMusicActive()
+                && audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC) == 15
+                && preferences().getInt("step", -1) == step
+                && preferences().getInt("master", -1) == master
+                && readMaster(audio) == master && audio.getStreamVolume(AudioManager.STREAM_MUSIC) == step;
     }
 
     /** 读取当前系统档位与主增益并反解百分比；不写设置、不返回过期目标值。 */
