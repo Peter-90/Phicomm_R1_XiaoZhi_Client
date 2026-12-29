@@ -1883,6 +1883,9 @@ public final class Alarm {
     private static String yieldOp() {
         boolean ringing = ringId().length() > 0;
         String back = closeRing();
+        if (back.startsWith("ERR")) {
+            return back;
+        }
         if (!ringing) {
             return "OK 没在响铃" + (back.length() > 0 ? "（" + back + "）" : "");
         }

@@ -345,6 +345,7 @@ public final class XzBootstrap {
             public void onTtsAudio(byte[] opusFrame) { SessionController s = session; if (s != null) s.onTtsAudio(opusFrame); }
             public void onTtsStop() { SessionController s = session; if (s != null) s.onTtsStop(); }
             public void onStt(String text) { SessionController s = session; if (s != null) s.onStt(text); }
+            public void onQuitRequested(String reason) { SessionController s = session; if (s != null) s.onQuitRequested(reason); }
             public void onClosed(String reason) { SessionController s = session; if (s != null) s.onClosed(reason); }
             public void onError(String msg) { SessionController s = session; if (s != null) s.onError(msg); }
         });

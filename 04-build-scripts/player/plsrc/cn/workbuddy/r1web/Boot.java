@@ -49,6 +49,7 @@ public final class Boot {
                 log("skip web: 非主进程");
                 return;
             }
+            FineVolume.init(app);   // 主增益是系统全局值，只由主进程恢复一次。
             /* pl-1.6.30：先把 SP 里存着的七彩开关接回来（含自驱泵）。
                以前只在 setOn(true) 那一刻起泵 ⇒ 进程一重启「页面显示开、灯却不动」。 */
             try {

@@ -294,7 +294,6 @@ public final class PlayerBridge {
     private static volatile boolean pushed;
 
     /** v1.3.100：最近一次设置的音量（0~100，-1=未设置过），仅供状态回显。 */
-    private static volatile int lastVolume = -1;
 
     /**
      * v1.3.132：粗粒度「音乐在播」软状态 —— 只跟踪经过本类的播放动作。
@@ -806,6 +805,18 @@ public final class PlayerBridge {
         }
     }
 
+    /** 只串行化取消与本地 play 消息发送；等待 TTS、prepare 和重试间隔均不持锁。 */
+    private static final Object kickLock = new Object();
+    // 分页请求在锁外等待，返回时也要能看到告别线程更新的代号。
+    private static volatile int kickGeneration = 0;
+
+    /** 主动告别撤销旧延迟起播，等已进入发送的消息结束后再暂停；新播放请求照常起播。 */
+    public static void cancelPendingPlay() {
+        synchronized (kickLock) {
+            kickGeneration++;
+        }
+    }
+
     /**
      * v1.3.93：补一脚「真正开始播」。
      *
@@ -862,6 +873,10 @@ public final class PlayerBridge {
      *              真没起来才补下一条（所以 times 只是兜底上限，正常跑不满）。
      */
     private static void kickPlay(final String why, final long delayMs, final int times) {
+        final int generation;
+        synchronized (kickLock) {
+            generation = kickGeneration;
+        }
         new Thread(new Runnable() {
             public void run() {
                 // ===== v1.3.365：起播前等小智把播报语说完 =====
@@ -878,9 +893,16 @@ public final class PlayerBridge {
                     } catch (Throwable t) {
                         // ignore
                     }
-                    boolean ok = msg(3, null);
-                    if (ok) {
-                        softPlaying = true;   // v1.3.132：补发的 play 也说明在播了
+                    boolean ok;
+                    synchronized (kickLock) {
+                        if (generation != kickGeneration) {
+                            SessionLog.i("kick play (" + why + "): cancelled by user quit");
+                            return;
+                        }
+                        ok = msg(3, null);
+                        if (ok) {
+                            softPlaying = true;   // v1.3.132：补发的 play 也说明在播了
+                        }
                     }
                     SessionLog.i("kick play (" + why + ") #" + (i + 1) + ": "
                             + (ok ? "sent" : "msgcenter FAIL"));
@@ -1984,64 +2006,60 @@ public final class PlayerBridge {
 
     // ---------------- v1.3.99：web 控制台接口 ----------------
 
-    /** 运行时状态（供 /api/status 展示） */
-    private static final int STREAM_MUSIC = 3;
-
     /**
-     * v1.3.100：直接改系统 STREAM_MUSIC 音量（player 播的就是这条流）。
-     * 用反射写，省掉对 android.media.AudioManager 的编译期依赖。
+     * 百分比统一交给 player 的主增益控制器，语音与网页使用同一音量曲线。
      *
-     * @return null 表示成功，否则返回失败原因（调用方据此回退到 DLNA）。
+     * @return null 表示已读回目标值，否则返回失败原因；不退回粗档或 DLNA。
      */
     private static String setSystemVolume(int lv0to100) {
-        Context c = app;
-        if (c == null) {
-            return "app context is null";
-        }
+        HttpURLConnection c = null;
         try {
-            Object am = c.getSystemService(Context.AUDIO_SERVICE);
-            if (am == null) {
-                return "AudioManager is null";
+            c = (HttpURLConnection) new URL("http://127.0.0.1:8080/api/act").openConnection();
+            c.setRequestMethod("POST");
+            c.setConnectTimeout(1200);
+            c.setReadTimeout(2000);
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=utf-8");
+            byte[] body = ("op=vol&v=" + lv0to100).getBytes("UTF-8");
+            c.setFixedLengthStreamingMode(body.length);
+            java.io.OutputStream out = c.getOutputStream();
+            try {
+                out.write(body);
+            } finally {
+                out.close();
             }
-            Class<?> cls = Class.forName("android.media.AudioManager");
-            int max = ((Integer) cls.getMethod("getStreamMaxVolume", int.class)
-                    .invoke(am, Integer.valueOf(STREAM_MUSIC))).intValue();
-            if (max <= 0) {
-                return "max volume=" + max;
+            int code = c.getResponseCode();
+            if (code != 200) {
+                return "播放器 HTTP " + code;
             }
-            int target = (int) (lv0to100 * max / 100.0f + 0.5f);
-            cls.getMethod("setStreamVolume", int.class, int.class, int.class)
-                    .invoke(am, Integer.valueOf(STREAM_MUSIC),
-                            Integer.valueOf(target), Integer.valueOf(0));
-            Log.i(TAG, "volume: set music stream " + target + "/" + max
-                    + " (req " + lv0to100 + "%, readback " + readSystemVolume() + "%)");
+            JSONObject result = new JSONObject(readAll(c.getInputStream(), 8192, 2500));
+            if (!result.optBoolean("ok", false)) {
+                return result.optString("msg", "播放器拒绝调整音量");
+            }
+            int actual = result.optInt("percent", -1);
+            if (actual != lv0to100) {
+                return "播放器音量读回 " + actual + "%，请求 " + lv0to100 + "%";
+            }
+            Log.i(TAG, "volume: player fine volume " + actual + "%");
             return null;
         } catch (Throwable t) {
-            return String.valueOf(t);
+            return "播放器音量接口不可用：" + t;
+        } finally {
+            if (c != null) {
+                c.disconnect();
+            }
         }
     }
 
-    /** 读回系统音乐流音量（0~100）。失败返回 -1。 */
-    private static int readSystemVolume() {
-        Context c = app;
-        if (c == null) {
-            return -1;
-        }
+    /** 读回主增益与媒体流共同形成的有效百分比；专用入口不反代 device。失败返回 -1。 */
+    static int readSystemVolume() {
         try {
-            Object am = c.getSystemService(Context.AUDIO_SERVICE);
-            if (am == null) {
-                return -1;
-            }
-            Class<?> cls = Class.forName("android.media.AudioManager");
-            int max = ((Integer) cls.getMethod("getStreamMaxVolume", int.class)
-                    .invoke(am, Integer.valueOf(STREAM_MUSIC))).intValue();
-            int cur = ((Integer) cls.getMethod("getStreamVolume", int.class)
-                    .invoke(am, Integer.valueOf(STREAM_MUSIC))).intValue();
-            if (max <= 0) {
-                return -1;
-            }
-            return (int) (cur * 100.0f / max + 0.5f);
+            JSONObject result = new JSONObject(httpGet("http://127.0.0.1:8080/api/volume",
+                    1000, 8192, 2000));
+            int percent = result.optInt("percent", -1);
+            return result.optBoolean("ok", false) && percent >= 0 && percent <= 100 ? percent : -1;
         } catch (Throwable t) {
+            Log.w(TAG, "read fine volume: " + t);
             return -1;
         }
     }
@@ -2441,7 +2459,7 @@ public final class PlayerBridge {
             // v1.3.172：播放模式回显（1=随机 2=顺序 3=单曲循环），页面 seg 据此高亮
             o.put("mode", lastMode);
             int v = readSystemVolume();
-            o.put("volume", v >= 0 ? v : lastVolume);
+            o.put("volume", v);
         } catch (Throwable t) {
             Log.w(TAG, "status json: " + t);
         }
@@ -3085,6 +3103,99 @@ public final class PlayerBridge {
         }
     }
 
+    // R1 同步脚本按约 200 字节/条控制曲库。沿用 4 MiB 读取预算，另限制跨查询驻留量。
+    private static final int LOCAL_SEARCH_MAX = 20000;
+
+    /** limit=0 供儿童点播和网页「不限制」使用。只拉命中页；全部校验成功才分配曲库序号。 */
+    private static List<Integer> fetchLocalSearch(String key) throws Exception {
+        int version = sIdxVer;
+        String base = sLocalApiBase;
+        if (base == null || base.length() == 0) base = nasBase();
+        if (base == null || base.length() == 0) throw new Exception("本地曲库地址不可用");
+        String api = base.endsWith("/api/lib/local") ? base
+                : base + (base.endsWith("/") ? "" : "/") + "api/lib/local";
+        String query = key.length() == 0 ? "" : "&q=" + URLEncoder.encode(key, "UTF-8");
+        long until = System.nanoTime() + 12000000000L;
+        int remaining = 4 * 1024 * 1024;
+        int total = -1;
+        LinkedHashMap<String, String[]> rows = new LinkedHashMap<String, String[]>();
+        for (int page = 1; ; page++) {
+            long ms = (until - System.nanoTime()) / 1000000L;
+            if (ms <= 0) throw new Exception("本地曲库查询超时，请缩小搜索范围");
+            String raw;
+            try {
+                raw = httpGet(api + "?size=500&page=" + page + query,
+                        (int) Math.min(ms, 6000L), remaining, ms);
+            } catch (Exception ex) {
+                // httpGet 的异常可能带完整源地址，不能直接放进控制台响应。
+                throw new Exception("本地曲库第 " + page + " 页读取失败，请重试或缩小范围", ex);
+            }
+            remaining -= raw.getBytes("UTF-8").length;
+            if (remaining < 0 || System.nanoTime() >= until) throw new Exception("本地曲库超过读取预算");
+            JSONObject data = new JSONObject(raw);
+            if (page == 1 && data.optBoolean("off", false)) return new ArrayList<Integer>();
+            if (page == 1) total = data.optInt("total", -1);
+            JSONArray list = data.optJSONArray("list");
+            if (!data.optBoolean("ok", true) || total < 0 || total > LOCAL_SEARCH_MAX
+                    || data.optInt("page", -1) != page || data.optInt("total", -1) != total
+                    || list == null || list.length() > 500 || (total > 0 && list.length() == 0)) {
+                throw new Exception("本地曲库分页异常或超出容量，请缩小搜索范围后重试");
+            }
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject t = list.optJSONObject(i);
+                String url = jstr(t, "url");
+                if (url.length() == 0 || rows.containsKey(url)) throw new Exception("本地曲库条目缺失或重复，请刷新");
+                rows.put(url, new String[]{jstr(t, "title"), jstr(t, "artist"), jstr(t, "file"),
+                        url, jstr(t, "album"), "", "", "localsearch"});
+            }
+            if (rows.size() > total || data.optBoolean("hasMore", false) != (rows.size() < total)) {
+                throw new Exception("本地曲库分页不完整，请刷新");
+            }
+            if (rows.size() == total) return pinLocalSearch(rows, version);
+            if (remaining == 0) throw new Exception("本地曲库超过读取预算");
+        }
+    }
+
+    /** 按本地 URL 复用序号。只在末尾新增，不能让已有网页结果和 lastIdx 指向别的歌。 */
+    private static synchronized List<Integer> pinLocalSearch(LinkedHashMap<String, String[]> rows,
+                                                             int version) throws Exception {
+        synchronized (tracks) {
+            if (!sIndexLight || sIdxVer != version) throw new Exception("曲库已刷新，请重新搜索");
+            long chars = 0;
+            Map<String, Integer> saved = new HashMap<String, Integer>();
+            for (int i = 0; i < tracks.size(); i++) {
+                String[] e = tracks.get(i);
+                if (e == null || e.length < 8 || !"localsearch".equals(e[7])) continue;
+                saved.put(e[3], Integer.valueOf(i));
+                if (!rows.containsKey(e[3])) chars += localSearchChars(e);
+            }
+            int count = saved.size();
+            for (String[] e : rows.values()) {
+                if (!saved.containsKey(e[3])) count++;
+                chars += localSearchChars(e);
+            }
+            if (count > LOCAL_SEARCH_MAX || chars > 4 * 1024 * 1024) {
+                throw new Exception("本地搜索缓存已满，请刷新音乐源后重试");
+            }
+            List<Integer> hits = new ArrayList<Integer>(rows.size());
+            for (String[] e : rows.values()) {
+                Integer pos = saved.get(e[3]);
+                if (pos == null) {
+                    pos = Integer.valueOf(tracks.size());
+                    tracks.add(e);
+                } else {
+                    tracks.set(pos.intValue(), e); // 媒体文件没换地址，但标题或分类可能已变更
+                }
+                hits.add(pos);
+            }
+            return hits;
+        }
+    }
+
+    private static int localSearchChars(String[] row) {
+        return row[0].length() + row[1].length() + row[2].length() + row[3].length() + row[4].length();
+    }
+
     /** v1.3.371：把按需拉来的本地曲目 append 进 tracks；via 标 "localpage"/"rand"，
      *  复用在线 append 的额度与回收机制（evictOldestOnline 认 online/rand，这里额外认
      *  localpage），并做同名同歌手去重。返回新入库条目的下标。 */
@@ -3094,9 +3205,10 @@ public final class PlayerBridge {
             return out;
         }
         synchronized (tracks) {
+            List<Integer> reuse = new ArrayList<Integer>();
             int need = onlineAppends + items.size() - ONLINE_APPEND_CAP;
             if (need > 0) {
-                int freed = evictOldestOnline(Math.max(ONLINE_APPEND_CAP / 2, need));
+                int freed = evictOldestOnline(Math.max(ONLINE_APPEND_CAP / 2, need), reuse);
                 onlineAppends = countOnlineAppends();
                 SessionLog.i("local page append 回收最早 " + freed + " 条（额度 " + ONLINE_APPEND_CAP + "）");
             }
@@ -3105,25 +3217,23 @@ public final class PlayerBridge {
                 if (it == null) {
                     continue;
                 }
-                int ex = findSameOnline(it);
+                int ex = findLocalPageUrl(it[3]);
                 if (ex >= 0) {
                     Integer k = Integer.valueOf(ex);
+                    reuse.remove(k);
                     if (!out.contains(k)) {
                         out.add(k);
                     }
                     continue;
-                }
-                if (onlineAppends >= ONLINE_APPEND_CAP) {
-                    break;
                 }
                 // 打上 via 标记（第 8 位），让回收/统计把它当「非本地段」的 append
                 String[] tagged = new String[]{
                         it[0], it[1], it[2], it[3],
                         it.length > 4 ? it[4] : "", it.length > 5 ? it[5] : "",
                         it.length > 6 ? it[6] : "", via};
-                tracks.add(tagged);
-                out.add(Integer.valueOf(tracks.size() - 1));
-                onlineAppends++;
+                int pos = storeAppend(tagged, reuse);
+                if (pos < 0) break;
+                out.add(Integer.valueOf(pos));
             }
         }
         return out;
@@ -3672,6 +3782,7 @@ public final class PlayerBridge {
             return out;
         }
         synchronized (tracks) {
+            List<Integer> reuse = new ArrayList<Integer>();
             // v1.3.186 ★：判据从「已超额」改成「本次装不下」。
             //   只判 onlineAppends > CAP 会留个半死的边界：额度恰好停在 400 时不回收，
             //   而下面的循环 400<=400 只加 1 条就到 401 ⇒ 用户点「周杰伦」只播 1 首，
@@ -3679,7 +3790,7 @@ public final class PlayerBridge {
             int need = onlineAppends + items.size() - ONLINE_APPEND_CAP;
             if (need > 0) {
                 // 一次多回收一点（至少半个额度）摊销成本，但必须覆盖本次缺口
-                int freed = evictOldestOnline(Math.max(ONLINE_APPEND_CAP / 2, need));
+                int freed = evictOldestOnline(Math.max(ONLINE_APPEND_CAP / 2, need), reuse);
                 // 计数以库里真实条目为准 —— loadIndex 重建过 / 有些 append 不是
                 // online/rand 时，counter 会和实际条目漂移，重数一遍最稳。
                 onlineAppends = countOnlineAppends();
@@ -3703,18 +3814,16 @@ public final class PlayerBridge {
                 int ex = findSameOnline(it);
                 if (ex >= 0) {
                     Integer k = Integer.valueOf(ex);
+                    reuse.remove(k);
                     if (!out.contains(k)) {
                         out.add(k);
                     }
                     reused++;
                     continue;
                 }
-                if (onlineAppends >= ONLINE_APPEND_CAP) {
-                    break;
-                }
-                tracks.add(it);
-                out.add(Integer.valueOf(tracks.size() - 1));
-                onlineAppends++;
+                int pos = storeAppend(it, reuse);
+                if (pos < 0) break;
+                out.add(Integer.valueOf(pos));
                 added++;
             }
             if (reused > 0) {
@@ -3729,28 +3838,51 @@ public final class PlayerBridge {
         return out;
     }
 
-    /**
-     * v1.3.186：删掉**最早收录**的在线 append 条目，腾额度。
-     *
-     * <p>只认 {@code via=online/rand}（真 append 的在线歌）：它们全部位于
-     * 「本地段 + 池段」之后的**尾部、按收录顺序排列** ⇒ 从头扫等于删最老的，
-     * 本地段与 pool 段的下标一个不动，调用方手里已算好的命中下标不受影响。
-     * player 队列持条目值拷贝 ⇒ 回收不影响正在播；被回收的歌下次照样能搜到。</p>
-     *
-     * @return 实际删掉几条
-     */
-    private static int evictOldestOnline(int target) {
+    /** 固定搜索序号之前的临时条目只能原位复用，不能 remove 导致后面的序号整体前移。 */
+    private static int evictOldestOnline(int target, List<Integer> reuse) {
+        int lastFixed = tracks.size() - 1;
+        for (; lastFixed >= 0; lastFixed--) {
+            String[] e = tracks.get(lastFixed);
+            if (e != null && e.length > 7 && "localsearch".equals(e[7])) break;
+        }
         int freed = 0;
-        for (int i = 0; i < tracks.size() && freed < target; ) {
+        for (int i = 0; i < tracks.size() && freed + reuse.size() < target; ) {
             String[] e = tracks.get(i);
             if (e != null && e.length > 7 && e[7] != null && isAppendedVia(e[7])) {
-                tracks.remove(i);
-                freed++;
+                if (i < lastFixed) {
+                    reuse.add(Integer.valueOf(i++));
+                } else {
+                    tracks.remove(i);
+                    freed++;
+                }
             } else {
                 i++;
             }
         }
         return freed;
+    }
+
+    /** 仅在持有 tracks 锁时使用；优先填回收位，不计作新增。 */
+    private static int storeAppend(String[] row, List<Integer> reuse) {
+        if (!reuse.isEmpty()) {
+            int pos = reuse.remove(0).intValue();
+            tracks.set(pos, row);
+            return pos;
+        }
+        if (onlineAppends >= ONLINE_APPEND_CAP) return -1;
+        tracks.add(row);
+        onlineAppends++;
+        return tracks.size() - 1;
+    }
+
+    /** 本地同名单集按 URL 去重，不借用在线池的同名歌曲。 */
+    private static int findLocalPageUrl(String url) {
+        for (int i = 0; i < tracks.size(); i++) {
+            String[] e = tracks.get(i);
+            if (e != null && e.length > 7 && ("localpage".equals(e[7]) || "localsearch".equals(e[7]))
+                    && url.equals(e[3])) return i;
+        }
+        return -1;
     }
 
     /** v1.3.371：append 段 via 判据（online=在线搜 / rand=在线随机 / localpage=本地按需拉），
@@ -3790,7 +3922,8 @@ public final class PlayerBridge {
         String a = songKey(it[1]);
         for (int i = 0; i < tracks.size(); i++) {
             String[] e = tracks.get(i);
-            if (e == null || e.length < 8 || e[7] == null || e[7].length() == 0) {
+            if (e == null || e.length < 8 || e[7] == null || e[7].length() == 0
+                    || "localsearch".equals(e[7]) || "localpage".equals(e[7])) {
                 continue;
             }
             if (t.equals(songKey(e[0])) && a.equals(songKey(e[1]))) {
@@ -5305,7 +5438,8 @@ public final class PlayerBridge {
                    append 进 tracks 后返回下标，直接作为结果 —— 这些条目 via=localpage
                    是本地真身，不再按 via 过滤（过滤只针对在线 append）。
                    ★ 老服务端不认 light ⇒ sIndexLight=false ⇒ 下面老逻辑一字不动。 */
-                hits = localFetchPage(key.length() > 0 ? key : null, false);
+                hits = lim <= 0 ? fetchLocalSearch(key)
+                        : localFetchPage(key.length() > 0 ? key : null, false);
                 // ★ v1.3.373：音乐源里直接填 OpenList 分享链接时，那批曲目是**并入本地段**
                 //   进内存的（via 空），而上面现拉的 /api/lib/local 只覆盖服务端本地库。
                 //   把内存里 via 空且命中 key 的条目补进结果（去重），Web 搜索也能搜到分享里的歌。
@@ -5324,8 +5458,7 @@ public final class PlayerBridge {
                     Integer ix = Integer.valueOf(i);
                     if (!hits.contains(ix)) hits.add(ix);
                 }
-                // 空词（列全部）在 light 下也现拉一批（服务端 size=50），够用；
-                // shuffle 仍由下面统一处理。hits 已是本地条目下标，跳过 via 过滤。
+                // 有上限时保留原来的候选页；不限量时已取完所有匹配页。洗牌仍统一处理。
             } else if (key.length() == 0) {
                 // 空关键词 ⇒ 全库（按下标原序）
                 // ★ v1.3.181：只列**本地**。在线歌播过一次就会 append 进 tracks
@@ -8053,6 +8186,7 @@ public final class PlayerBridge {
     }
 
     public static String dispatch(String op, JSONObject args) {
+        final int requestGeneration = kickGeneration;
         try {
             // v1.3.130：先把「用户到底说了什么」告诉 MusicResume，它据此决定要不要
             // 在会话结束时把唤醒期间暂停的音乐接回去（见 MusicResume 类注释）。
@@ -8316,20 +8450,13 @@ public final class PlayerBridge {
                 if (lv < 0 || lv > 100) {
                     return "ERR level 需要 0~100";
                 }
-                // v1.3.100：优先直接改系统 STREAM_MUSIC 音量。player 播的就是这条流，
-                // 一条 API 立刻生效，不依赖 DLNA 状态机（DLNA 忙时会给 501 且
-                // 只影响它的音量，与系统流还不同源）。
+                // 与网页共用 player 控制器；不能把失败伪装成旧的粗档调整成功。
                 String err = setSystemVolume(lv);
                 if (err == null) {
-                    lastVolume = lv;
-                    return "OK 音量设为 " + lv + "（系统音乐流）";
+                    return "OK 音量设为 " + lv + "%";
                 }
-                SessionLog.i("volume sys fail: " + err + " -> fallback dlna");
-                rcs("SetVolume", "<u:SetVolume xmlns:u=\"urn:schemas-upnp-org:service:RenderingControl:1\">"
-                        + "<InstanceID>0</InstanceID><Channel>Master</Channel>"
-                        + "<DesiredVolume>" + lv + "</DesiredVolume></u:SetVolume>");
-                lastVolume = lv;
-                return "OK 音量设为 " + lv + "（DLNA 兜底）";
+                SessionLog.i("volume fail: " + err);
+                return err.startsWith("ERR") ? err : "ERR " + err;
             }
             if ("random".equals(op)) {
                 if (!idxLoaded) {
@@ -8348,6 +8475,9 @@ public final class PlayerBridge {
                 List<Integer> randomCandidates = null;
                 if (sIndexLight) {
                     List<Integer> local = localFetchPage(null, true);
+                    if (requestGeneration != kickGeneration) {
+                        return "ERR 会话已结束，已取消本次播放";
+                    }
                     if (local.size() > 0) {
                         randomCandidates = local;
                         SessionLog.i("random light: 现拉本地随机 " + local.size() + " 首");
@@ -8768,6 +8898,9 @@ public final class PlayerBridge {
                    老服务端非 light ⇒ localFetchPage 直接返回空，这里等于没发生。 */
                 if (sIndexLight && q.length() > 0) {
                     List<Integer> localHits = localFetchPage(q, false);
+                    if (requestGeneration != kickGeneration) {
+                        return "ERR 会话已结束，已取消本次播放";
+                    }
                     if (localHits.size() > 0) {
                         SessionLog.i("play_song light: 现拉本地 " + localHits.size()
                                 + " 条命中「" + q + "」");

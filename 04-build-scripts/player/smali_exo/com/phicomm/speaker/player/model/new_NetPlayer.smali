@@ -562,6 +562,34 @@
 
 .method private HandlePlayCompleted()V
     .registers 5
+    # r1web: 列表循环队尾即停：队尾播完不回卷（单曲队列 = 单曲循环）
+    iget v0, p0, Lcom/phicomm/speaker/player/model/new_NetPlayer;->mPlayMode:I
+
+    iget v1, p0, Lcom/phicomm/speaker/player/model/new_NetPlayer;->mPlayPos:I
+
+    iget-object v2, p0, Lcom/phicomm/speaker/player/model/new_NetPlayer;->mPlaylist:Ljava/util/List;
+
+    if-eqz v2, :listend_done_off
+
+    invoke-interface {v2}, Ljava/util/List;->size()I
+
+    move-result v2
+
+    invoke-static {v0, v1, v2}, Lcn/workbuddy/r1web/PCtl;->stopAtListEnd(III)Z
+
+    move-result v0
+
+    if-eqz v0, :listend_done_off
+
+    invoke-virtual {p0}, Lcom/phicomm/speaker/player/model/new_NetPlayer;->stop()Z
+
+    iget-object v0, p0, Lcom/phicomm/speaker/player/model/new_NetPlayer;->mContext:Landroid/content/Context;
+
+    invoke-static {v0}, Lcom/phicomm/speaker/player/helpers/MessageHelper;->reportPlayEnd(Landroid/content/Context;)V
+
+    return-void
+
+    :listend_done_off
 
     .line 770
     new-instance v0, Ljava/lang/StringBuilder;
@@ -811,6 +839,28 @@
 
 .method private HandlePlayerBufferingCompleted()V
     .registers 4
+    # r1web: 列表循环队尾即停：队尾播完不回卷（单曲队列 = 单曲循环）
+    iget v0, p0, Lcom/phicomm/speaker/player/model/new_NetPlayer;->mPlayMode:I
+
+    iget v1, p0, Lcom/phicomm/speaker/player/model/new_NetPlayer;->mPlayPos:I
+
+    iget-object v2, p0, Lcom/phicomm/speaker/player/model/new_NetPlayer;->mPlaylist:Ljava/util/List;
+
+    if-eqz v2, :listend_buf_off
+
+    invoke-interface {v2}, Ljava/util/List;->size()I
+
+    move-result v2
+
+    invoke-static {v0, v1, v2}, Lcn/workbuddy/r1web/PCtl;->stopAtListEnd(III)Z
+
+    move-result v0
+
+    if-eqz v0, :listend_buf_off
+
+    return-void
+
+    :listend_buf_off
 
     .line 802
     new-instance v0, Ljava/lang/StringBuilder;

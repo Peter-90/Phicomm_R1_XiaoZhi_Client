@@ -668,6 +668,34 @@ public final class PCtl {
         }
     }
 
+    /**
+     * 主动调音量前先关铃并确认旧音量已恢复；成功返回 null，失败返回 ERR。
+     * HTTP 期间不持有 PCtl/FineVolume 锁，允许 device 同时读取本地音量。
+     */
+    static String prepareVolumeChange() {
+        try {
+            String reply = Proxy.post("/api/act", "op=alarm_yield", 1500);
+            JSONObject result = new JSONObject(reply == null ? "" : reply);
+            String message = result.optString("msg", "").trim();
+            // 兼容旧 device 将 restore 的 ERR 包进 OK 文案的情况，不能误报成功。
+            int errorAt = message.indexOf("ERR");
+            if (errorAt >= 0) {
+                Boot.log("prepareVolumeChange: " + reply);
+                return message.substring(errorAt);
+            }
+            if (!result.optBoolean("ok", false)
+                    || !(message.equals("OK") || message.startsWith("OK "))) {
+                Boot.log("prepareVolumeChange: 未确认让路 " + reply);
+                return "ERR 未确认闹钟音量已恢复，请稍后重试";
+            }
+            Proxy.invalidate();
+            return null;
+        } catch (Throwable error) {
+            Boot.log("prepareVolumeChange: " + error);
+            return "ERR 无法确认闹钟已停止，请启动小智后重试";
+        }
+    }
+
     /** 跳到队列第 i 首（0-based）。列表顺序完全不变。 */
     public static String playAt(int i) {
         EasyPlayer p = ep();
@@ -1620,25 +1648,14 @@ public final class PCtl {
         }
     }
 
+    /** 用户百分比音量：系统档位配合主增益，音乐与小智回复一起生效。 */
+    public static String setVolPercent(int percent) {
+        return FineVolume.setPercent(percent);
+    }
+
+    /** 原始整数档位入口，同时取消主增益衰减与持久细调记录。 */
     public static String setVol(int v) {
-        try {
-            AudioManager am = am();
-            if (am == null) {
-                return "ERR 拿不到 AudioManager";
-            }
-            int mx = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-            if (v < 0) {
-                v = 0;
-            }
-            if (v > mx) {
-                v = mx;
-            }
-            am.setStreamVolume(AudioManager.STREAM_MUSIC, v, 0);
-            Boot.log("音量 -> " + v + "/" + mx);
-            return "OK 音量 " + v + "/" + mx;
-        } catch (Throwable t) {
-            return "ERR 设音量失败：" + t;
-        }
+        return FineVolume.setStep(v);
     }
 
     private static AudioManager am() {
@@ -1821,6 +1838,28 @@ public final class PCtl {
         boolean f = readAbFlag();
         Boot.log("abNoSkipOnErr[引擎进程] 队列不可用 ⇒ 标记 => " + f);
         return f;
+    }
+
+    /**
+     * 列表循环（mode=2）自然播完最后一首时，是否原地停、不回卷到第 0 首。
+     *
+     * <p>原厂 {@code getNextPosition} 在队尾一律回卷：队列只有一首（语音点一首在线歌、
+     * 点名一集故事）时就成了单曲循环，播完一遍又从头放。现在队尾播完即停；
+     * 手动「下一首」不经过这里，照旧可以回到第一首。</p>
+     *
+     * <p>节目行（有声书）例外、保持回卷 —— device 的 tail-kick 靠「回卷」续拉下一批。
+     * 节目判据复用 {@link #abNoSkipOnErr()}（引擎进程读主进程写的 r1_abnow 标记）。
+     * 由引擎 HandlePlayCompleted / HandlePlayerBufferingCompleted 的 smali 闸门
+     * （patch_list_end.py）调用。</p>
+     */
+    public static boolean stopAtListEnd(int mode, int pos, int size) {
+        if (mode != 2 || size <= 0 || pos < size - 1) {
+            return false;
+        }
+        boolean ab = abNoSkipOnErr();
+        Boot.log("stopAtListEnd pos=" + pos + "/" + size + " 节目行=" + ab
+                + (ab ? " ⇒ 保持回卷" : " ⇒ 队尾停"));
+        return !ab;
     }
 
     private static String ok(boolean r, String what) {

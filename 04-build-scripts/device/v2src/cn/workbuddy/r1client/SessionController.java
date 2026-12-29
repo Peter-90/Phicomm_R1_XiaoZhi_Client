@@ -600,12 +600,14 @@ public final class SessionController implements
             }
             polls = 0;
             farewellActive = false;
-            // v1.3.362：同一条收尾任务现在有两个来源 —— 服务器告别语、单轮模式。
+            // 服务器告别语、单轮模式、主动退出共用等待播放排空的收尾。
             String reason = endCloseReason;
             endCloseReason = "farewell";
             String m;
             if ("one-shot".equals(reason)) {
                 m = "one-shot mode: reply played -> closing session (连续对话已关，不再聆听)";
+            } else if ("user-quit".equals(reason)) {
+                m = "user quit: reply played -> closing session";
             } else {
                 m = "server farewell playback done -> closing session"
                         + " (server already ended it; next wake = fresh session)";
@@ -620,8 +622,110 @@ public final class SessionController implements
     private volatile boolean farewellActive = false;
 
     /** v1.3.362：farewellEndTask 挂断时用的理由（ws.close 的原因串，日志/排查用）。
-     *  服务器告别 = "farewell"；单轮模式说完就下线 = "one-shot"。 */
+     *  服务器告别 = "farewell"；单轮模式 = "one-shot"；主动退出 = "user-quit"。 */
     private volatile String endCloseReason = "farewell";
+
+    // ============ 退出词：用户说「再见 / 关机」等 → 暂停播放，回复播完再下线 ============
+    /**
+     * 只匹配 STT 最后一个分句整段，避免「播放再见青春」「怎么关机」误退出。
+     * 「关机」只结束本轮对话并暂停播放，不操作系统电源。
+     */
+    private static final java.util.regex.Pattern EXIT_WORD_RE = java.util.regex.Pattern.compile(
+            "^(小智){0,2}(好了|好的|好|那)?(你)?(先|可以)?"
+                    + "(再见|拜拜|回见|关机|退下|下线|下班|下去|不聊了|没事了"
+                    + "|安静|闭嘴|住口|别吵|休息(一下)?|别说了|不要说了|别说话|不要说话"
+                    + "|别打扰(我)?|不要打扰(我)?|停止对话|结束对话|结束会话|别理我|不用理我"
+                    + "|不用你|先这样|就这样)(吧|了|啦|哦|呀|喽)*(小智)?$");
+
+    /** 没有回复音频时最多等 8s；出过声但缺少 tts stop 时等 3s 静默与本地排空。 */
+    private static final long USER_EXIT_FALLBACK_MS = 8000L;
+    private static final long USER_EXIT_QUIET_MS = 3000L;
+
+    /** 退出锁保持到新唤醒或会话结束；分段 TTS 不能重新开放上行。 */
+    private volatile boolean userExit = false;
+    private volatile long userExitMs = 0L;
+    /** 只在真实音频帧到达时更新，不把 tts start 当成已经出声。 */
+    private volatile long lastTtsAudioMs = 0L;
+
+    /** 取最后一个非空分句，整段匹配明确的结束用语。 */
+    static boolean isExitWord(String text) {
+        if (text == null) {
+            return false;
+        }
+        String[] parts = text.split("[\\p{P}\\s]+");
+        for (int i = parts.length - 1; i >= 0; i--) {
+            String t = parts[i].replaceAll("[\\p{S}]", "");
+            if (t.length() > 0) {
+                return EXIT_WORD_RE.matcher(t).matches();
+            }
+        }
+        return false;
+    }
+
+    /** 未收到 tts stop 的退出兜底；每 500ms 检查音频静默和本地播放状态。 */
+    private final Runnable userExitWatch = new Runnable() {
+        public void run() {
+            if (!userExit || state == State.IDLE) {
+                return;
+            }
+            long now = android.os.SystemClock.elapsedRealtime();
+            boolean spoke = lastTtsAudioMs > userExitMs;
+            TtsPlayer p = player;
+            boolean drained = (p == null) || !p.isPlaying() || p.isDrained();
+            String why = null;
+            if (spoke && drained && now - lastTtsAudioMs >= USER_EXIT_QUIET_MS) {
+                why = "reply finished (no tts stop, audio quiet " + (now - lastTtsAudioMs) + "ms)";
+            } else if (!spoke && now - userExitMs >= USER_EXIT_FALLBACK_MS) {
+                why = "no TTS within " + (USER_EXIT_FALLBACK_MS / 1000) + "s";
+            }
+            if (why == null) {
+                main.postDelayed(this, 500L);
+                return;
+            }
+            Log.i(TAG, "user quit: " + why + " -> closing session");
+            SessionLog.i("user quit: " + why + " -> closing session");
+            ws.close("user-quit");
+        }
+    };
+
+    private void clearUserExit() {
+        userExit = false;
+        main.removeCallbacks(userExitWatch);
+    }
+
+    /** onStt 的本地兜底，与云端 quit 共用同一退出路径。 */
+    private void checkExitWord(String text) {
+        if (isExitWord(text)) {
+            onQuitRequested("exit word");
+        }
+    }
+
+    /** 立即锁住上行并暂停播放，等待本轮回复播完；重复请求不重复暂停。 */
+    @Override
+    public void onQuitRequested(String why) {
+        if (state == State.IDLE || userExit) {
+            return;
+        }
+        userExit = true;
+        userExitMs = android.os.SystemClock.elapsedRealtime();
+        PlayerBridge.cancelPendingPlay(); // 2.0.7 起播可能还在等 TTS，告别后不能补发 play。
+        cueOnDisconnect = false;
+        main.removeCallbacks(idleAlertTask);
+        main.removeCallbacks(userExitWatch);
+        main.postDelayed(userExitWatch, 500L);
+        SessionLog.i("quit requested (" + why + ") -> pause playback, end session after this reply");
+        // 与用户说「暂停」走同一路径，登记用户暂停，避免 MusicResume 收尾后自动接回。
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    SessionLog.i("quit pause => "
+                            + PlayerBridge.dispatch("pause", new org.json.JSONObject()));
+                } catch (Throwable t) {
+                    Log.w(TAG, "quit pause: " + t);
+                }
+            }
+        }, "exit-pause").start();
+    }
 
     /** CONNECTING 期间 pending 缓冲上限（60ms/帧，250 帧 = 15s） */
     private static final int MAX_PENDING_FRAMES = 250;
@@ -1533,6 +1637,7 @@ public final class SessionController implements
         }
 
         if (state == State.IDLE) {
+            clearUserExit();
             // v1.3.20：唤醒即出声 —— 先播应答音再开流。
             // 根因（2026-10-04 17:27 实测）：唤醒后设备全程静默直到服务器开口，
             // 用户无从判断「到底醒了没」，等了几十秒才说话，而那时 25s 无 TTS 看门狗
@@ -1544,6 +1649,7 @@ public final class SessionController implements
             pendingWakeReport = detectEnabled ? lastWakeWord : null;
             startSession();
         } else if (state == State.TTS_PLAYING) {
+            clearUserExit();
             long sinceTts = android.os.SystemClock.elapsedRealtime() - lastTtsFrameMs;
             TtsPlayer p = player;
             // v1.3.17：判活改用「最近一帧 TTS 音频的到达时刻」而非 isPlaying()
@@ -1609,22 +1715,25 @@ public final class SessionController implements
             // 即可；只有服务器对这次唤醒**毫无反应**时，才由 wakeProbe 判僵尸并重启
             // （并把影子音频回放，用户不用重说）。
             long sinceTts = android.os.SystemClock.elapsedRealtime() - lastTtsFrameMs;
-            if (sinceTts < TTS_STREAM_QUIET_MS) {
+            if (!farewellActive && sinceTts < TTS_STREAM_QUIET_MS) {
                 // 刚刚还在推 TTS 音频 —— 这一声多半是喇叭声产生的 KWS 误命中
+                // 已收到 tts stop 的收尾期允许新唤醒撤销关闭任务。
                 Log.i(TAG, "wake ignored (TTS still streaming, sinceTts=" + sinceTts + "ms)");
                 return;
             }
+            clearUserExit();        // 仅接受的新唤醒解除退出锁；被忽略的回声不能撤销看护。
             // 可能还压在「TTS 结束后的上行恢复窗口」里 —— 立刻放行，别吃掉用户开头的话
             main.removeCallbacks(resumeUplinkTask);
-            // v1.3.362：单轮模式下「TTS 播完 → 300ms 后挂断」的收尾任务可能已排队。
-            // 用户在这个窗口里又喊了唤醒词 = 明确还想说话 ⇒ 撤销这次挂断，
-            // 就着这条还活着的会话继续听（省掉一次 5~7s 重连）。
-            // 不撤的后果：唤醒刚放行上行，300ms 后连接被自己关掉 —— 体感「喊了没反应」。
-            if (farewellActive && "one-shot".equals(endCloseReason)) {
+            // 主动退出、服务器告别、官方单轮都可能正在等待排空；新唤醒撤掉旧收尾。
+            if (farewellActive) {
                 main.removeCallbacks(farewellEndTask);
                 farewellActive = false;
                 endCloseReason = "farewell";
-                SessionLog.i("one-shot end cancelled by wakeup (turn continues)");
+                setState(State.LISTENING);
+                if (!dropWakeWordAudio) {
+                    ws.sendStartListening();  // dropWakeAudio 开启时已经重发。
+                }
+                SessionLog.i("session end cancelled by wakeup (turn continues)");
             }
             suppressUplink = false;
             echoGateOn = false;   // v1.3.49：唤醒是明确的"我要说话"，撤掉电平闸门
@@ -1837,6 +1946,8 @@ public final class SessionController implements
         serverFarewell = false;
         main.removeCallbacks(farewellEndTask);
         farewellActive = false;
+        endCloseReason = "farewell";
+        clearUserExit();
         setState(State.CONNECTING);
         synchronized (uplinkDump) {
             uplinkDump.clear(); // v1.3.3：dump 只覆盖本会话
@@ -1966,6 +2077,8 @@ public final class SessionController implements
         main.removeCallbacks(farewellEndTask); // v1.3.23：告别收尾一并撤
         serverFarewell = false;
         farewellActive = false;
+        endCloseReason = "farewell";
+        clearUserExit();
         boolean wasSession = (state != State.IDLE);
         if (wasSession) {
             // v1.3.20：一行定性「这次没回复到底怪谁」——
@@ -2266,7 +2379,7 @@ public final class SessionController implements
         // ~400ms 播放轨排空 ⇒ HAL 回声抑制失配 ⇒ 泄漏 raw 44~144 与人声 52~112 重叠，
         // 这些帧上行必被服务端当成插话（这就是「被小智自己的声音打断」）。
         boolean bargeIn = bargeInAllowed();
-        if (suppressUplink || (state != State.LISTENING && !bargeIn)) {
+        if (suppressUplink || userExit || (state != State.LISTENING && !bargeIn)) {
             return;
         }
         // v1.3.2：补发进行中实时帧改道排队（服务器端时间线单调，防交错）
@@ -2522,12 +2635,19 @@ public final class SessionController implements
         clearShadow();
         touchDownlink();                       // v1.3.16
         long nowEl = android.os.SystemClock.elapsedRealtime();
+        // 新一段 TTS 会撤销排空收尾，重新武装静默兜底并等待这一段的真实首帧。
+        if (userExit) {
+            userExitMs = nowEl;
+            main.removeCallbacks(userExitWatch);
+            main.postDelayed(userExitWatch, 500L);
+        }
         // v1.3.23：**空闲告别识别**。服务器不会无缘无故主动开口 —— 上一次人声
         // 已经过去 farewellIdleSec 秒它才说话，那几乎必然是它在念告别语，而官方
         // 服务器念完告别就不理会这条会话了（18:19 实测）。这里先标记，等
         // onTtsStop 播完再关会话（不让用户听半句被切断）。
         main.removeCallbacks(farewellEndTask);
         farewellActive = false;
+        endCloseReason = "farewell";
         // v1.3.24：静默基准从「麦克风最后人声」换成「距上一次 tts stop 多久」——
         // **不再吃麦克风噪声**。v1.3.23 用 lastUserVoiceMs 判定实测失效：
         // 2026-10-04 18:44 那条「好像没人应我，那我先休息啦」本该判告别却没判 ——
@@ -2589,6 +2709,7 @@ public final class SessionController implements
         }
         touchDownlink();     // v1.3.16
         lastTtsFrameMs = android.os.SystemClock.elapsedRealtime();  // v1.3.16：喂静默看门狗
+        lastTtsAudioMs = lastTtsFrameMs;   // 主动退出看护只认真实音频帧。
         // v1.3.14：延迟埋点 —— STT 出字 -> 服务器首个 TTS 音频帧
         if (latFirstTtsMs == 0L) {
             latFirstTtsMs = android.os.SystemClock.elapsedRealtime();
@@ -2681,16 +2802,20 @@ public final class SessionController implements
         // 用户此时唤醒 -> 话喂进死 socket -> 探测 7s 才重启 -> 影子回放丢头 ->
         // 8s 延迟 + 丢字（2026-10-04 18:19 实测）。现在：播完即关，回 IDLE，
         // 下一次唤醒走全新会话（应答音 + 1.2s 预缓冲补发），既不静默也不丢字。
-        if (serverFarewell) {
+        if (serverFarewell || userExit) {
+            boolean byUser = userExit;
             serverFarewell = false;
+            // 保持退出锁，后续分段 TTS 仍须等回复播完；看护暂交给排空任务。
+            main.removeCallbacks(userExitWatch);
             farewellActive = true;
+            endCloseReason = byUser ? "user-quit" : "farewell";
             suppressUplink = true;   // 告别语还在喇叭里，别把回声喂回服务器
             setState(State.LISTENING); // 保持状态自洽（上行被 suppressUplink 挡住）
             main.removeCallbacks(noTtsWatchdog);
             main.removeCallbacks(idleAlertTask);
             main.removeCallbacks(farewellEndTask);
             main.postDelayed(farewellEndTask, 800L);
-            String fm = "server farewell -> end session after playback"
+            String fm = (byUser ? "user quit" : "server farewell") + " -> end session after playback"
                     + " (skip " + (listenIdleMs / 1000) + "s listen idle)";
             Log.i(TAG, fm);
             SessionLog.i(fm);
@@ -2840,6 +2965,7 @@ public final class SessionController implements
         disarmWakeProbe();   // v1.3.19：服务器听懂了 = 会话是活的，探测解除
         clearShadow();
         sttThisTurn = true;  // v1.3.23：有 STT = 服务器确实在回应，本轮不可能是「空闲告别」
+        checkExitWord(text);
         // v1.3.147：服务器听懂了 ⇒ 用户在等回答 ⇒ 拾音灯换蓝色播报灯（原厂是在
         // onASREventRecordingStop 做这件事：关掉方向灯 + turnOnLoadingLight）。
         R1Lights.busyOn();
